@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@/utils/supabase/server";
 import { sendFunnelAlert } from "@/utils/notifications";
-import { buildSummary, deriveStages, uncountedButton, explainFailure, quoteFormEmailNote, resultsButtonNote, resultsButtonWorked, summarizeWalk, type FinalActionLike, type ResultsButton, type WalkReport } from "@/utils/funnel-report";
+import { buildSummary, deriveStages, digestRun, stoppedBySafeMode, type RunDigest, uncountedButton, explainFailure, quoteFormEmailNote, resultsButtonNote, resultsButtonWorked, summarizeWalk, type FinalActionLike, type ResultsButton, type WalkReport } from "@/utils/funnel-report";
 
 // The funnel tester (tester/ in this project) runs as its own always-on process:
 // a walk drives a real browser for minutes, which does not fit a serverless function.
@@ -15,6 +15,33 @@ const FUNNEL_TESTER_API_KEY = process.env.FUNNEL_TESTER_API_KEY;
 // Minimum gap before the same funnel can be tested again after a finished test
 // A day: Twilio blocks test numbers that are sent codes again and again
 const RETEST_COOLDOWN_MINUTES = Number(process.env.FUNNEL_RETEST_COOLDOWN_MINUTES || 24 * 60);
+// A test still on "Testing..." after this long is stopped and marked as timed out.
+// Generous: a two-device test can wait several times for a test number to be free.
+export const TEST_TIME_LIMIT_MINUTES = Number(process.env.FUNNEL_TEST_TIME_LIMIT_MINUTES || 60);
+/** How a timed-out test's failure starts (the dashboard explains it) */
+export const TIMED_OUT = "Timed out";
+
+// One save at a time per funnel. Both the page (polling) and the background job (see
+// funnel-test-job.ts) ask whether a test has finished; without this, both could save
+// the same finished test twice (two reports, two history rows, two alert emails).
+// Kept on globalThis so Next's hot reload doesn't make a second map.
+const syncLocks: Map<string, Promise<unknown>> = ((globalThis as any).__funnelSyncLocks ??= new Map());
+async function withSyncLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = syncLocks.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(fn);
+  syncLocks.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (syncLocks.get(key) === next) syncLocks.delete(key);
+  }
+}
+
+// The funnel as it is in the database right now (another poll may have just saved it)
+async function freshFunnel(supabase: SupabaseClient, funnel: any): Promise<any> {
+  const { data } = await supabase.from("funnels").select("*").eq("id", funnel.id).maybeSingle();
+  return data ?? funnel;
+}
 
 // Same rule as the /api/check routes: signed in and listed in ADMIN_EMAIL.
 // Returns the Supabase client, or the error response to send back.
@@ -36,7 +63,8 @@ export async function requireAdmin() {
   return { supabase };
 }
 
-export const VIEWPORTS = ["desktop", "mobile"] as const;
+// In the order they are tested
+export const VIEWPORTS = ["mobile", "desktop"] as const;
 type Viewport = (typeof VIEWPORTS)[number];
 
 const deviceLabel = (v: Viewport) => (v === "desktop" ? "Desktop" : "Mobile");
@@ -47,11 +75,13 @@ const REPORTS_KEPT = 2;
 
 // Copy a finished report into the database (the tester's own files can be wiped by
 // a redeploy) and drop the oldest beyond REPORTS_KEPT. Returns the new row's id.
-async function saveReport(
+// kind "site_ui" = the whole-website design check, "pricing" = the pricing check;
+// those use viewport "both" (one report covers mobile and desktop)
+export async function saveReport(
   supabase: SupabaseClient,
   funnelId: string,
-  kind: "test" | "ui",
-  viewport: Viewport,
+  kind: "test" | "ui" | "site_ui" | "pricing",
+  viewport: Viewport | "both",
   status: string,
   report: unknown
 ): Promise<string | null> {
@@ -101,6 +131,14 @@ async function saveReport(
 // Funnel test: AI walk through the funnel on desktop then mobile
 // ---------------------------------------------------------------------------
 
+export interface QaIssueDigest {
+  code: string;
+  severity: string;
+  what: string;
+  subject: string;
+  step: number | null;
+}
+
 interface ViewportResult {
   status: "passed" | "failed" | "error";
   failure: string | null;
@@ -121,6 +159,29 @@ interface ViewportResult {
   // Google Tag Manager was found on the quote form (on at least one step - a single
   // step can miss it while the page is busy); false = the site has no GTM
   gtm_found?: boolean | null;
+  // Outcome, reason, screenshot, trace... for the "Results by device" table
+  run?: RunDigest | null;
+  // Prices read during the walk, checked by code against the funnel's pricing rules
+  // (tester/pricing-rules) and by plain sanity checks. "fail" only from a rule.
+  pricing?: {
+    status: string;
+    rulesFile: string | null;
+    path: string | null;
+    notes: string[];
+    finalPriceText: string | null;
+    answers?: string[];
+    /** Item | API price | page price | expected | result (tester/src/pricing.ts) */
+    rows?: PriceRowLite[];
+    /** Where the first price showed, and whether that is before the contact details */
+    firstPrice?: { step: number | null; text: string | null; contactStep: number | null; beforeContact: boolean | null } | null;
+    apiOnly?: number;
+    priceSource?: string | null;
+  } | null;
+  // Quote form test cases, PASS / FAIL / NOT CHECKED (tester/src/formCases.ts)
+  form_cases?: FormCaseLite[] | null;
+  // The QA report's Critical and Warning issues (not the run's own failure, shown above),
+  // as codes from tester/src/issueCatalog.ts - for the issue lists and the summary page
+  qa_issues?: QaIssueDigest[] | null;
 }
 
 // Accepts "desktop", "mobile" or both, as the funnel tester's own dashboard offers
@@ -130,13 +191,14 @@ export function parseViewports(raw: unknown): Viewport[] {
   return picked.length ? picked : [...VIEWPORTS];
 }
 
-// Kick off a walk (desktop first, then mobile) and mark the funnel as running.
-// Each device submits the funnel's form for real, so each one creates a real lead.
+// Kick off a walk (mobile first, then desktop) and mark the funnel as running.
+// With WBT_ALLOW_LIVE_SUBMIT=true on the tester, each device submits the funnel's form
+// for real, so each one creates a real lead; otherwise it stops just before that.
 // Every test starts on the client's homepage, as a real visitor would. For a funnel
 // page such as /ashp-quote/ the walker is told to enter the site through the link to
 // that page, so each service's funnel (boiler, heat pump, air con, solar...) is reached
 // via its own button rather than whichever the walker would pick first.
-async function testEntry(supabase: SupabaseClient, funnel: { url: string; domain_id?: string | null }) {
+export async function testEntry(supabase: SupabaseClient, funnel: { url: string; domain_id?: string | null }) {
   const target = new URL(funnel.url);
   if (target.pathname.replace(/\/+$/, "") === "") return { startUrl: funnel.url, entryHint: undefined };
 
@@ -168,30 +230,14 @@ export async function startFunnelTest(
   testResultsButtons = true,
   // A person pressing Run test on this one funnel and confirming "test again anyway"
   // skips the cool-down below; automatic and bulk tests never do
-  ignoreCooldown = false
+  ignoreCooldown = false,
+  // true = this test was already claimed (marked running) by claimFunnelTest, while
+  // the landing page check ran first
+  claimed = false
 ) {
   // Never two tests of one funnel at once, whoever starts them (page, auto-test,
   // script) - each one submits the form, so overlapping runs mean duplicate leads
-  const { data: current } = await supabase
-    .from("funnels")
-    .select("test_status, test_finished_at")
-    .eq("id", funnel.id)
-    .maybeSingle();
-  if (current?.test_status === "running") {
-    throw new Error("A test is already running for this funnel");
-  }
-  // Cool-down after a finished test: re-testing the same funnel over and over asks
-  // its site for SMS codes again and again, which gets test numbers blocked. A test
-  // that was stopped or crashed (status "error") can be re-run straight away.
-  if (!ignoreCooldown && (current?.test_status === "passed" || current?.test_status === "failed") && current.test_finished_at) {
-    const readyAt = new Date(current.test_finished_at).getTime() + RETEST_COOLDOWN_MINUTES * 60_000;
-    if (Date.now() < readyAt) {
-      const mins = Math.ceil((readyAt - Date.now()) / 60_000);
-      throw new Error(
-        `This funnel was tested less than ${hoursOrMinutes(RETEST_COOLDOWN_MINUTES)} ago. To protect the test phone numbers from being blocked, it can be tested again in ${hoursOrMinutes(mins)}.`
-      );
-    }
-  }
+  if (!claimed) await checkCanStart(supabase, funnel.id, ignoreCooldown);
 
   const { startUrl, entryHint } = await testEntry(supabase, funnel);
   const res = await funnelTesterFetch("/run-batch", {
@@ -208,7 +254,8 @@ export async function startFunnelTest(
     throw new Error(data.error || `Funnel tester responded with status ${res.status}`);
   }
 
-  const startedAt = new Date().toISOString();
+  // A claimed test keeps its start time, so the time limit counts the landing check too
+  const startedAt = claimed ? ((await freshFunnel(supabase, funnel)).test_started_at ?? new Date().toISOString()) : new Date().toISOString();
   const { error } = await supabase
     .from("funnels")
     .update({
@@ -226,6 +273,86 @@ export async function startFunnelTest(
   if (error) throw error;
 
   return { runId: data.batchId as string, startedAt };
+}
+
+// Is a new test allowed now? Throws a readable reason when not:
+//  - a test is already running for this funnel
+//  - the cool-down after a finished test: re-testing the same funnel over and over asks
+//    its site for SMS codes again and again, which gets test numbers blocked. A test
+//    that was stopped or crashed (status "error") can be re-run straight away.
+export async function checkCanStart(supabase: SupabaseClient, funnelId: string, ignoreCooldown: boolean) {
+  const { data: current } = await supabase
+    .from("funnels")
+    .select("test_status, test_finished_at")
+    .eq("id", funnelId)
+    .maybeSingle();
+  if (current?.test_status === "running") {
+    throw new Error("A test is already running for this funnel");
+  }
+  if (!ignoreCooldown && (current?.test_status === "passed" || current?.test_status === "failed") && current.test_finished_at) {
+    const readyAt = new Date(current.test_finished_at).getTime() + RETEST_COOLDOWN_MINUTES * 60_000;
+    if (Date.now() < readyAt) {
+      const mins = Math.ceil((readyAt - Date.now()) / 60_000);
+      throw new Error(
+        `This funnel was tested less than ${hoursOrMinutes(RETEST_COOLDOWN_MINUTES)} ago. To protect the test phone numbers from being blocked, it can be tested again in ${hoursOrMinutes(mins)}.`
+      );
+    }
+  }
+}
+
+// Marks a test as started before its walk begins (the landing page check runs first),
+// so the page shows "Running..." and the test belongs to the server from now on.
+// Returns false when another test got there first.
+export async function claimFunnelTest(supabase: SupabaseClient, funnelId: string): Promise<{ startedAt: string } | null> {
+  const startedAt = new Date().toISOString();
+  const claim = {
+    test_status: "running",
+    test_run_id: null,
+    test_failure: null,
+    test_steps: null,
+    test_tracking_ok: null,
+    test_report_file: null,
+    test_results: null,
+    test_started_at: startedAt,
+    test_finished_at: null,
+  };
+  // Two separate claims, each only succeeding when no test is running:
+  //  1. a funnel never tested has no status (NULL); "not running" never matches NULL in
+  //     the database, so without this a new funnel could never start
+  //  2. a funnel tested before, whose status isn't "running"
+  const fresh = await supabase.from("funnels").update(claim).eq("id", funnelId).is("test_status", null).select("id");
+  if (fresh.error) throw fresh.error;
+  if (fresh.data && fresh.data.length > 0) return { startedAt };
+  const { data, error } = await supabase.from("funnels").update(claim).eq("id", funnelId).neq("test_status", "running").select("id");
+  if (error) throw error;
+  return data && data.length > 0 ? { startedAt } : null;
+}
+
+// A test still running after TEST_TIME_LIMIT_MINUTES: stop it on the tester and mark it
+// as timed out, with the reason. Returns the saved funnel, or null when it isn't stuck.
+// Nothing is decided when the tester can't be reached (it may be running on another
+// computer): that test is left alone.
+async function timeOutIfStuck(supabase: SupabaseClient, funnel: any): Promise<any | null> {
+  const started = funnel.test_started_at ? new Date(funnel.test_started_at).getTime() : NaN;
+  if (!Number.isFinite(started) || Date.now() - started < TEST_TIME_LIMIT_MINUTES * 60_000) return null;
+  try {
+    if (funnel.test_run_id) await funnelTesterFetch(`/batch/${encodeURIComponent(funnel.test_run_id)}/cancel`, { method: "POST" });
+    if (funnel.ui_status === "running" && funnel.ui_run_id) {
+      await funnelTesterFetch(`/check-ui-batch/${encodeURIComponent(funnel.ui_run_id)}/cancel`, { method: "POST" });
+    }
+  } catch (err: any) {
+    if (err?.code === "TESTER_OFFLINE") return null;
+  }
+  const where = funnel.test_run_id ? "during the quote form test" : "during the landing page check, before the quote form test started";
+  const update: Record<string, unknown> = {
+    test_status: "error",
+    test_failure: `${TIMED_OUT}: the test was still on "Testing..." after ${TEST_TIME_LIMIT_MINUTES} minutes (${where}), so it was stopped. Usually the site stopped answering, or the test waited too long for a free test phone number. Run it again; if it happens again, open the step-by-step report.`,
+    test_finished_at: new Date().toISOString(),
+  };
+  if (funnel.ui_status === "running") Object.assign(update, { ui_status: "error", ui_results: null, ui_checked_at: new Date().toISOString() });
+  const { data: updated, error } = await supabase.from("funnels").update(update).eq("id", funnel.id).eq("test_status", "running").select().maybeSingle();
+  if (error) throw error;
+  return updated ?? (await freshFunnel(supabase, funnel));
 }
 
 // Turn one finished device run into its result, saving the full report to the database
@@ -253,6 +380,9 @@ async function readViewportResult(
       const [report] = await reportRes.json();
       if (report) {
         result.failure = report.failure || null;
+        result.run = digestRun(report);
+        // Ended on purpose: not a fault of the funnel, so no "broken" email either
+        if (stoppedBySafeMode(report.failure)) result.status = "error";
         result.site_problem = summarizeWalk(report).siteProblem ?? null;
         // Only the buttons on the results page itself count - not the steps inside
         // them (e.g. "Add" / "Next" within checkout)
@@ -279,6 +409,52 @@ async function readViewportResult(
           };
         }
         result.steps = Array.isArray(report.steps) ? report.steps.length : null;
+        if (Array.isArray(report.qa?.issues)) {
+          result.qa_issues = report.qa.issues
+            .filter((i: any) => i && i.code && i.severity !== "Info" && !i.fromRunFailure)
+            .slice(0, 20)
+            .map((i: any) => ({ code: String(i.code), severity: String(i.severity), what: String(i.what ?? "").slice(0, 300), subject: String(i.subject ?? ""), step: i.step ?? null }));
+        }
+        if (report.pricing) {
+          const p = report.pricing;
+          result.pricing = {
+            status: String(p.status ?? "not tested"),
+            rulesFile: p.rulesFile ?? null,
+            // The rule path this run followed (its name), if any
+            path: typeof p.path === "string" ? p.path : p.path?.name ?? null,
+            // Fail notes from the rule first, then the "Suspicious" sanity notes
+            notes: (Array.isArray(p.notes) ? p.notes : [])
+              .map((n: any) => (typeof n === "string" ? n : String(n?.text ?? "")))
+              .filter(Boolean)
+              .slice(0, 8),
+            finalPriceText: p.finalPriceText ?? null,
+            answers: Array.isArray(p.answers) ? p.answers.slice(0, 30).map(String) : [],
+            // Problems first, so a long product list never hides one
+            rows: (Array.isArray(p.rows) ? p.rows : [])
+              .sort((a: any, b: any) => (a.result === "PASS" ? 1 : 0) - (b.result === "PASS" ? 1 : 0))
+              .slice(0, 60)
+              .map((r: any) => ({ ...r, item: cut(r.item, 120), note: cut(r.note, 240) })),
+            firstPrice: p.firstPrice ?? null,
+            apiOnly: typeof p.apiOnly === "number" ? p.apiOnly : 0,
+            priceSource: p.priceSource ?? null,
+          };
+          // A displayed price that breaks the funnel's rules fails the test (never the
+          // sanity notes: those are only "Suspicious")
+          if (p.status === "fail" && result.status === "passed") {
+            result.status = "failed";
+            result.failure = `Pricing: ${result.pricing.notes[0] ?? "the price shown doesn't match the pricing rules"}`;
+          }
+        }
+        if (Array.isArray(report.formCases)) {
+          result.form_cases = report.formCases.slice(0, 30).map((c: any) => ({
+            test: cut(c.test, 120),
+            steps: cut(c.steps, 300),
+            expected: cut(c.expected, 300),
+            actual: cut(c.actual, 400),
+            result: c.result === "PASS" || c.result === "FAIL" ? c.result : "NOT CHECKED",
+            ...(c.code ? { code: String(c.code) } : {}),
+          }));
+        }
         // An "_otp" screenshot is taken on every SMS-code screen the walk handled
         result.email_note = quoteFormEmailNote(report);
         result.otp_seen = Array.isArray(report.steps) && report.steps.some((s: any) => /_otp\.png$/.test(s?.screenshot ?? ""));
@@ -293,16 +469,61 @@ async function readViewportResult(
   return result;
 }
 
+/** One quote form test case, as saved with the test */
+export interface FormCaseLite {
+  test: string;
+  steps: string;
+  expected: string;
+  actual: string;
+  result: "PASS" | "FAIL" | "NOT CHECKED";
+  code?: string;
+}
+
+/** One price row: the API price, the price on the page, and the verdict */
+export interface PriceRowLite {
+  item: string;
+  source: "api" | "rules";
+  apiPrice: number | null;
+  pagePrice: number | null;
+  pageText: string | null;
+  expected: number | null;
+  step: number | null;
+  result: "PASS" | "FAIL" | "SUSPICIOUS" | "NOT CHECKED";
+  note: string;
+}
+
+const cut = (v: unknown, n: number) => String(v ?? "").slice(0, n);
+
 // What the page shows for each device while a walk runs
 export interface LiveRun {
   status: "queued" | "running" | "completed" | "failed";
   messages: string[];
   latestScreenshot?: string;
+  // Paused until a test phone number can be sent a code again
+  waitingForOtpCapacity?: boolean;
 }
 
 // Ask the backend how a running test is going. While it runs, returns each device's
-// live log and newest screenshot; once every device has finished, saves the outcome.
+// live log and newest screenshot; once every device has finished, saves the outcome
+// (only once, whoever asks: the page or the background job). A test running for longer
+// than TEST_TIME_LIMIT_MINUTES is stopped and marked as timed out.
 export async function syncFunnelTest(
+  supabase: SupabaseClient,
+  funnel: any
+): Promise<{ funnel: any; message?: string; screenshot?: string; live?: Partial<Record<Viewport, LiveRun>> }> {
+  if (funnel.test_status !== "running") return { funnel };
+  return withSyncLock(`test:${funnel.id}`, async () => {
+    const row = await freshFunnel(supabase, funnel);
+    if (row.test_status !== "running") return { funnel: row };
+    const timedOut = await timeOutIfStuck(supabase, row);
+    if (timedOut) return { funnel: timedOut };
+    // Claimed, and the landing page check is still running first
+    if (!row.test_run_id) return { funnel: row, message: "Checking the landing page's quote buttons first..." };
+    return syncFunnelTestNow(supabase, row);
+  });
+}
+
+async function syncFunnelTestNow(
   supabase: SupabaseClient,
   funnel: any
 ): Promise<{ funnel: any; message?: string; screenshot?: string; live?: Partial<Record<Viewport, LiveRun>> }> {
@@ -325,7 +546,7 @@ export async function syncFunnelTest(
     // Only the devices chosen for this test have a run
     const tested = VIEWPORTS.filter(v => runs[v]);
 
-    const active = tested.find(v => runs[v]?.status === "running" || runs[v]?.status === "queued");
+    const active = tested.find(v => runs[v]?.status === "running") ?? tested.find(v => runs[v]?.status === "queued");
     if (active && !batch.done) {
       const live: Partial<Record<Viewport, LiveRun>> = {};
       for (const v of tested) {
@@ -334,6 +555,7 @@ export async function syncFunnelTest(
           // The log grows by a few lines a second; the page only needs the recent part
           messages: (runs[v].messages || []).slice(-200),
           latestScreenshot: runs[v].latestScreenshot,
+          waitingForOtpCapacity: !!runs[v].waitingForOtpCapacity,
         };
       }
       const messages: string[] = runs[active]?.messages || [];
@@ -650,7 +872,19 @@ async function readUiResult(
   };
 }
 
+// Same as syncFunnelTest, for the landing page check: saved only once, whoever asks
 export async function syncUiCheck(
+  supabase: SupabaseClient,
+  funnel: any
+): Promise<{ funnel: any; message?: string }> {
+  if (funnel.ui_status !== "running") return { funnel };
+  return withSyncLock(`ui:${funnel.id}`, async () => {
+    const row = await freshFunnel(supabase, funnel);
+    return syncUiCheckNow(supabase, row);
+  });
+}
+
+async function syncUiCheckNow(
   supabase: SupabaseClient,
   funnel: any
 ): Promise<{ funnel: any; message?: string }> {
@@ -670,7 +904,7 @@ export async function syncUiCheck(
     const batch = await statusRes.json();
     const item = batch.items?.[0] ?? {};
 
-    const active = VIEWPORTS.find(v => item[v]?.status === "running" || item[v]?.status === "queued");
+    const active = VIEWPORTS.find(v => item[v]?.status === "running") ?? VIEWPORTS.find(v => item[v]?.status === "queued");
     if (active && !batch.done) {
       const messages: string[] = item[active]?.messages || [];
       return { funnel, message: `${deviceLabel(active)}: ${messages[messages.length - 1] || "Starting..."}` };

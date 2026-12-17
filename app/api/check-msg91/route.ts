@@ -78,7 +78,7 @@ export async function GET(request: NextRequest) {
   } catch (error: any) {
     console.error("MSG91 check error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Settings · Check MSG91 SMS") },
       { status: 500 }
     );
   }

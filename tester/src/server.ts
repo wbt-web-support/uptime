@@ -3,15 +3,31 @@ import cors from "cors";
 import path from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { walkFunnel, checkPageUi, type CtaCheckResult, type GrammarIssue, type QuoteButtonResult } from "./aiWalker";
+import { walkFunnel, checkPageUi, liveSubmitAllowed, type CtaCheckResult, type GrammarIssue, type QuoteButtonResult } from "./aiWalker";
 import { logger } from "./logger";
+import { createOtpSession, getOtpPool, otpLimits, parseNumbers, type OtpSession } from "./otpPool";
 import { quickCheckFunnel } from "./quickCheck";
+import { checkWholeSite, DEFAULT_MAX_PAGES } from "./siteCheck";
+import { checkPath, rulesFor, type PathCheck } from "./pricing";
+// QA test mode (see README-QA-TEST-MODE.md)
+import { addConsoleFilter, deepRedact, installConsoleRedaction, redactSecret } from "./qa/identity";
+import { hideNumbers, hideNumbersDeep, numberLabel } from "./phoneMask";
+import { EXPECTED_EVENTS } from "./qa/expectedEvents";
+import { hideStripeSecrets } from "./qa/network";
+import { allowedSubmitHosts, approvedHosts, envAllowedSubmitHosts, isApprovedHost, qaApiHost, qaConfig, setApprovedHost, setSubmitSite, submitSites } from "./qa/config";
+import { deleteTestData, getQaMessages, getQaStatus, previewTestData } from "./qa/laravelApi";
 
 try {
   process.loadEnvFile(path.join(__dirname, "..", ".env.local"));
 } catch {
   // no .env.local - fine if config is set some other way
 }
+// From here on, nothing printed to the console can show the secret test email
+installConsoleRedaction();
+// ...and no test phone number either: "Number 1 (…9700)" instead (see phoneMask.ts)
+addConsoleFilter(hideNumbers);
+// A Stripe live secret key a site leaks (reported as Critical) is never printed or saved
+addConsoleFilter(hideStripeSecrets);
 
 const PORT = process.env.PORT ?? 4000;
 // On Railway the app folder is wiped on every redeploy (including the one a
@@ -72,6 +88,14 @@ app.use((req, res, next) => {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
+  next();
+});
+
+// Every JSON answer (live progress, results, the number pool) shows the test phone
+// numbers as labels and never the QA secret. Numbers are only ever typed in, never sent back.
+app.use((_req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (body?: unknown) => json(hideNumbersDeep(deepRedact(body)));
   next();
 });
 
@@ -229,7 +253,8 @@ app.get("/reports/:file", (req, res) => {
   try {
     const content = readFileSync(path.join(REPORT_DIR, file), "utf-8");
     res.setHeader("Content-Type", "application/json");
-    res.send(content);
+    // Reports written before numbers were hidden still have them: hide them on the way out
+    res.send(hideStripeSecrets(hideNumbers(redactSecret(content))));
   } catch {
     res.status(404).json({ error: "Report not found" });
   }
@@ -253,6 +278,19 @@ app.get("/screenshot", (req, res) => {
   } catch {
     res.status(404).json({ error: "Screenshot not found" });
   }
+});
+
+// The Playwright trace of a run, to open with "npx playwright show-trace" or at
+// https://trace.playwright.dev. Same rule as screenshots: only files in that folder.
+app.get("/trace", (req, res) => {
+  const requested = typeof req.query.path === "string" ? path.resolve(req.query.path) : "";
+  if (!requested.startsWith(SCREENSHOT_ROOT + path.sep) || path.basename(requested) !== "trace.zip") {
+    res.status(403).json({ error: "Path not allowed" });
+    return;
+  }
+  res.download(requested, "trace.zip", { dotfiles: "allow" }, (err) => {
+    if (err && !res.headersSent) res.status(404).json({ error: "Trace not found" });
+  });
 });
 
 interface RunStatus {
@@ -298,6 +336,7 @@ app.post("/run", (req, res) => {
   // can take minutes) with no feedback.
   walkFunnel(url, {
     screenshotDir,
+    otp: otpSessionFor(url, { onWaiting: (note) => note && status.messages.push(note) }),
     onProgress: (msg) => status.messages.push(msg),
   })
     .then((result) => {
@@ -305,7 +344,7 @@ app.post("/run", (req, res) => {
       const reportFile = `${timestamp}.json`;
       writeFileSync(
         path.join(REPORT_DIR, reportFile),
-        JSON.stringify([{ name: displayName, ...result }], null, 2)
+        hideStripeSecrets(hideNumbers(JSON.stringify([{ name: displayName, ...result }], null, 2)))
       );
       status.status = "completed";
       status.reportFile = reportFile;
@@ -336,6 +375,8 @@ interface ViewportRunStatus {
   completed?: boolean;
   error?: string;
   screenshotDir?: string;
+  // Every test number is at its limit: the run is paused until one is free again
+  waitingForOtpCapacity?: boolean;
   // Filled in when status is requested, so the dashboard can show what the
   // bot is looking at right now.
   latestScreenshot?: string;
@@ -371,11 +412,12 @@ interface BatchItemStatus {
 }
 
 function parseViewports(raw: unknown): Viewport[] {
-  if (raw === undefined) return ["desktop", "mobile"];
+  if (raw === undefined) return ["mobile", "desktop"];
   if (!Array.isArray(raw) || raw.length === 0 || raw.some((v) => v !== "desktop" && v !== "mobile")) {
     throw new Error('viewports must be a non-empty array of "desktop" and/or "mobile"');
   }
-  return (["desktop", "mobile"] as Viewport[]).filter((v) => raw.includes(v));
+  // Mobile first, then desktop with the same answers
+  return (["mobile", "desktop"] as Viewport[]).filter((v) => raw.includes(v));
 }
 
 interface BatchStatus {
@@ -387,56 +429,14 @@ interface BatchStatus {
 }
 
 const MAX_BATCH_SIZE = 20;
-// Rotates through TWILIO_PHONE_NUMBERS across single-lane runs (see /run-batch)
-let nextBatchNumberIndex = 0;
 
-// Test numbers held by a walk that is running right now. When desktop and mobile
-// run at the same time, each keeps its own number - two walks waiting for a code on
-// one number couldn't tell whose code is whose - so neither may switch to the
-// number the other one is using.
-const numbersInUse = new Set<string>();
-
-// Desktop first, then mobile - one after the other. FUNNEL_PARALLEL_DEVICES=true
-// runs both at the same time instead (about half the time, when two different
-// numbers are free)
+// Mobile first, then desktop - one after the other, so desktop can repeat mobile's
+// answers. FUNNEL_PARALLEL_DEVICES=true runs both at the same time instead: quicker, but
+// each device needs its own test number and only shares the random choice of answers.
 const PARALLEL_DEVICES = process.env.FUNNEL_PARALLEL_DEVICES === "true";
 
-// ---------------------------------------------------------------------------
-// SMS code usage per number per day. Twilio doesn't cap receiving, but a number
-// that collects lots of verification codes risks Twilio's OTP filter (30038) and
-// sites' own "too many attempts" blocks - so each number gets a daily budget.
-// Kept in a small file so it survives restarts.
-// ---------------------------------------------------------------------------
-// 0 (the default) = no daily limit. The SMS services send codes to the test
-// numbers with Twilio's RiskCheck off, so Fraud Guard no longer blocks them for
-// getting many codes; codes are still counted so the dashboard can show them.
-// Set e.g. FUNNEL_OTP_DAILY_LIMIT=10 to cap each number again.
-const OTP_DAILY_LIMIT = Number(process.env.FUNNEL_OTP_DAILY_LIMIT || 0);
-const OTP_USAGE_FILE = path.join(DATA_DIR, "otp-usage.json");
-
-const today = () => new Date().toISOString().slice(0, 10);
-
-function readOtpUsage(): Record<string, number> {
-  try {
-    const saved = JSON.parse(readFileSync(OTP_USAGE_FILE, "utf-8"));
-    return saved.date === today() ? saved.counts ?? {} : {};
-  } catch {
-    return {};
-  }
-}
-
-function recordOtpUse(phoneNumber: string) {
-  const counts = readOtpUsage();
-  counts[phoneNumber] = (counts[phoneNumber] ?? 0) + 1;
-  try {
-    writeFileSync(OTP_USAGE_FILE, JSON.stringify({ date: today(), counts }, null, 2));
-  } catch (err) {
-    logger.error("could not save SMS code usage", err);
-  }
-  logger.info(`SMS code received on ${phoneNumber}: ${counts[phoneNumber]}${OTP_DAILY_LIMIT > 0 ? `/${OTP_DAILY_LIMIT}` : ""} today`);
-}
-
-const hasOtpBudget = (phoneNumber: string) => OTP_DAILY_LIMIT <= 0 || (readOtpUsage()[phoneNumber] ?? 0) < OTP_DAILY_LIMIT;
+// The test numbers, their limits and every code send live in otpPool.ts, shared by all
+// websites and both devices.
 
 // ---------------------------------------------------------------------------
 // Which test number each website's SMS codes actually reach. A site's own SMS
@@ -489,11 +489,12 @@ function siteAvoidsNumber(url: string, number: string): boolean {
   return Date.now() - new Date(entry.missingAt).getTime() < SITE_NUMBER_BACKOFF_HOURS * 3600_000;
 }
 
-// How long ago this site last texted a code to this number (Infinity: never). Seen
-// on Cambridge Solar: its Battery quote texted a number, and 4 minutes later its
-// Solar quote's request to text the same number was refused (409) and the page hung
-// on "Loading..." - so a site gets a number it hasn't texted for SITE_NUMBER_GAP_MIN.
-const SITE_NUMBER_GAP_MIN = Number(process.env.FUNNEL_SITE_NUMBER_GAP_MIN || 15);
+// How long ago this site last texted a code to this number (Infinity: never). Off by
+// default: one number is used for every site until it reaches its limit. Some sites
+// refuse a second code to the same number within minutes (seen on Cambridge Solar: 409,
+// then the page hung on "Loading...") - set FUNNEL_SITE_NUMBER_GAP_MIN=15 to keep that
+// many minutes between two codes from one site to one number.
+const SITE_NUMBER_GAP_MIN = Number(process.env.FUNNEL_SITE_NUMBER_GAP_MIN || 0);
 function siteTextedAgoMs(url: string, number: string): number {
   const at = readSiteNumbers()[siteKey(url)]?.[number]?.receivedAt;
   return at ? Date.now() - new Date(at).getTime() : Infinity;
@@ -543,16 +544,19 @@ const blockedSince = (phoneNumber: string): string | null => {
   return at && Date.now() - new Date(at).getTime() < BLOCK_SHOWN_HOURS * 3600_000 ? at : null;
 };
 
-// The test numbers in use: TWILIO_PHONE_NUMBERS minus any in FUNNEL_PAUSED_NUMBERS
-// (a number Twilio can't deliver codes to for now - seen: codes sent to it via RCS,
-// which a Twilio number can't receive, error 63036). Remove it from that list to
-// use the number again.
-function activeTestNumbers(): string[] {
-  const paused = (process.env.FUNNEL_PAUSED_NUMBERS ?? "").split(",").map((n) => n.trim()).filter(Boolean);
-  return (process.env.TWILIO_PHONE_NUMBERS ?? "")
-    .split(",")
-    .map((n) => n.trim())
-    .filter((n) => n && !paused.includes(n));
+// One run's access to the shared number pool, with what this server knows about numbers:
+// blocked by Twilio's Fraud Guard = never now; codes from this site don't reach it (or it
+// was texted by this site a moment ago, when that gap is set) = only if nothing else is free
+function otpSessionFor(
+  url: string,
+  options: { shouldStop?: () => boolean; onWaiting?: (note: string | null) => void } = {}
+): OtpSession {
+  return createOtpSession(getOtpPool(), {
+    site: siteKey(url),
+    isBlocked: (n) => !!blockedSince(n),
+    avoid: (n) => siteAvoidsNumber(url, n) || siteTextedRecently(url, n),
+    ...options,
+  });
 }
 
 // The daily no-submit check of one funnel (see quickCheck.ts): ~30 seconds, answered
@@ -574,15 +578,401 @@ app.post("/quick-check", async (req, res) => {
 });
 
 app.get("/sms-usage", (_req, res) => {
-  const counts = readOtpUsage();
-  const numbers = activeTestNumbers();
+  const { dailyCap } = otpLimits();
   res.json({
-    date: today(),
+    date: new Date().toISOString().slice(0, 10),
     // null = no daily limit
-    limit: OTP_DAILY_LIMIT > 0 ? OTP_DAILY_LIMIT : null,
-    numbers: numbers.map((number) => ({ number, used: counts[number] ?? 0, blockedAt: blockedSince(number) })),
+    limit: dailyCap > 0 ? dailyCap : null,
+    numbers: getOtpPool().status().map((n) => ({ number: n.number, used: n.usedToday, blockedAt: blockedSince(n.number) })),
   });
 });
+
+const otpPoolStatus = () => {
+  const { maxSends, windowMs, dailyCap } = otpLimits();
+  return {
+    numbers: getOtpPool().status().map((n) => ({ ...n, blockedAt: blockedSince(n.number) })),
+    source: getOtpPool().source(),
+    maxSends,
+    windowMinutes: windowMs / 60_000,
+    dailyCap: dailyCap > 0 ? dailyCap : null,
+    // false = safe mode: tests stop before the contact details are sent
+    liveSubmit: liveSubmitAllowed(),
+  };
+};
+
+// Every test number with its sends in the current window and the time until it's free
+app.get("/otp-pool", (_req, res) => {
+  res.json(otpPoolStatus());
+});
+
+// Change the numbers: { numbers: ["+44..."] }, or { numbers: null } for .env.local's
+app.put("/otp-pool", (req, res) => {
+  try {
+    const raw = req.body?.numbers;
+    const numbers = raw === null ? null : parseNumbers(raw);
+    if (numbers && numbers.length === 0) throw new Error("Enter at least one number, or go back to the ones in .env.local");
+    getOtpPool().setNumbers(numbers);
+    res.json(otpPoolStatus());
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// QA test mode routes. None of them ever return the secret, the API token,
+// full phone numbers or codes. Errors are cleaned with redactSecret too.
+// ---------------------------------------------------------------------------
+const qaError = (res: express.Response, err: unknown, status = 502) =>
+  res.status(status).json({ error: redactSecret(err instanceof Error ? err.message : String(err)) });
+
+// Is test mode set up? Tester side (yes/no only) plus what Laravel reports
+app.get("/qa/status", async (_req, res) => {
+  const cfg = qaConfig();
+  const tester = {
+    secretSet: cfg.secretValid,
+    emailDomainSet: !!cfg.emailDomain,
+    emailDomainWrong: cfg.emailDomainWrong,
+    apiHost: qaApiHost() || null,
+    apiTokenSet: !!cfg.apiToken,
+    inboxSet: !!cfg.inbox,
+    liveBlockersCleared: cfg.liveBlockersCleared,
+    liveSubmitAsked: liveSubmitAllowed(),
+    // The only websites where a run may really submit (WBT_ALLOWED_SUBMIT_HOSTS)
+    allowedSubmitHosts: allowedSubmitHosts(),
+    // Where each entry comes from: tester/.env.local, or the website page's switch
+    envAllowedSubmitHosts: envAllowedSubmitHosts(),
+    submitSites: submitSites(),
+    approvedHosts: approvedHosts(),
+    // For the "Ready for real test?" checklist. Labels only, never the numbers themselves.
+    otp: (() => {
+      const pool = getOtpPool();
+      const numbers = pool.numbers();
+      const status = pool.status();
+      return {
+        labels: numbers.map((n) => numberLabel(n, numbers)),
+        total: numbers.length,
+        availableNow: status.filter((n) => n.cooldownMs === 0).length,
+        // Every number has used up its daily allowance: waiting minutes won't help
+        allCapped: status.length > 0 && status.every((n) => n.reason === "daily"),
+      };
+    })(),
+    // How many expected tracking events each funnel type has (qa/expectedEvents.ts)
+    expectedEvents: Object.fromEntries(Object.entries(EXPECTED_EVENTS).map(([type, list]) => [type, list.length])),
+  };
+  if (!cfg.apiUrl || !cfg.apiToken) {
+    res.json({ tester, laravel: null, laravelError: "WBT_QA_API_URL / WBT_QA_API_TOKEN not set" });
+    return;
+  }
+  try {
+    res.json({ tester, laravel: await getQaStatus(), laravelError: null });
+  } catch (err) {
+    res.json({ tester, laravel: null, laravelError: redactSecret((err as Error).message) });
+  }
+});
+
+// The emails Laravel captured for one test run: GET /qa/messages?run=<runId>
+app.get("/qa/messages", async (req, res) => {
+  const run = String(req.query.run ?? "");
+  if (!/^[A-Za-z0-9]{1,40}$/.test(run)) {
+    res.status(400).json({ error: "run must be a test run id" });
+    return;
+  }
+  try {
+    res.json({ run, messages: await getQaMessages(run) });
+  } catch (err) {
+    qaError(res, err);
+  }
+});
+
+// Clear test data, step 1: what would be deleted, plus a token for step 2
+app.post("/qa/test-data/preview", async (_req, res) => {
+  try {
+    res.json(await previewTestData());
+  } catch (err) {
+    qaError(res, err);
+  }
+});
+
+// Clear test data, step 2: delete exactly what the preview showed. Laravel refuses
+// if anything changed since the preview (the token no longer matches).
+app.post("/qa/test-data/delete", async (req, res) => {
+  const token = req.body?.token;
+  if (typeof token !== "string" || !token) {
+    res.status(400).json({ error: "Preview first: the token from the preview is needed" });
+    return;
+  }
+  try {
+    res.json(await deleteTestData(token));
+  } catch (err) {
+    qaError(res, err, 409);
+  }
+});
+
+// "Allow test submits" switch for one website: { host, allowed, note? }
+app.post("/qa/submit-site", (req, res) => {
+  const host = String(req.body?.host ?? "").trim().toLowerCase();
+  try {
+    setSubmitSite(host, req.body?.allowed === true, typeof req.body?.note === "string" ? req.body.note.slice(0, 200) : undefined);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  logger.info(`QA: test submits ${req.body?.allowed === true ? "allowed" : "no longer allowed"} on ${host}`);
+  res.json({ host, allowedSubmitHosts: allowedSubmitHosts(), submitSites: submitSites() });
+});
+
+// Approve (or un-approve) one live site for watched test submits: { host, approved, note? }
+app.post("/qa/approve", (req, res) => {
+  const host = String(req.body?.host ?? "").trim().toLowerCase();
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(host)) {
+    res.status(400).json({ error: "host must be a site's host name, e.g. example.co.uk" });
+    return;
+  }
+  const approved = req.body?.approved !== false;
+  const note = typeof req.body?.note === "string" ? req.body.note.slice(0, 200) : undefined;
+  setApprovedHost(host, approved, note);
+  logger.info(`QA: ${host} ${approved ? "approved" : "no longer approved"} for watched live test submits`);
+  res.json({ host, approved: isApprovedHost(host), approvedHosts: approvedHosts() });
+});
+
+// ---------------------------------------------------------------------------
+// Whole-website design check (see siteCheck.ts): finds the pages, checks each one
+// on mobile and desktop, never fills in or submits anything. One check per website
+// at a time; the latest one per website is kept here (the app saves it).
+// ---------------------------------------------------------------------------
+interface SiteCheckJob {
+  id: string;
+  site: string;
+  status: "running" | "done" | "failed";
+  messages: string[];
+  startedAt: string;
+  finishedAt?: string;
+  reportFile?: string;
+  error?: string;
+  cancelled?: boolean;
+  /** Set by the app once it has saved the result */
+  saved?: boolean;
+}
+const siteJobs = new Map<string, SiteCheckJob>(); // by site (host without www)
+const siteOf = (url: string) => new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+
+// Start: { url, maxPages? }
+app.post("/check-site", (req, res) => {
+  let url: URL;
+  try {
+    url = new URL(String(req.body?.url ?? ""));
+    if (!/^https?:$/.test(url.protocol)) throw new Error();
+  } catch {
+    res.status(400).json({ error: "url must be a website address (http or https)" });
+    return;
+  }
+  const site = siteOf(url.href);
+  const current = siteJobs.get(site);
+  if (current?.status === "running") {
+    res.status(409).json({ error: "This website's design is being checked already", job: current });
+    return;
+  }
+  const maxPages = Math.max(1, Math.min(200, Number(req.body?.maxPages) || DEFAULT_MAX_PAGES));
+  const job: SiteCheckJob = { id: `${new Date().toISOString().replace(/[:.]/g, "-")}-site`, site, status: "running", messages: [], startedAt: new Date().toISOString() };
+  siteJobs.set(site, job);
+  const screenshotDir = path.join(SCREENSHOT_ROOT, `site-${slugify(site)}-${job.id}`);
+  (async () => {
+    try {
+      const result = await checkWholeSite(url.href, {
+        maxPages,
+        screenshotDir,
+        onProgress: (m) => {
+          job.messages.push(m);
+          if (job.messages.length > 300) job.messages.splice(0, 100);
+        },
+        shouldStop: () => !!job.cancelled,
+      });
+      mkdirSync(REPORT_DIR, { recursive: true });
+      job.reportFile = `site-check-${job.id}.json`;
+      writeFileSync(path.join(REPORT_DIR, job.reportFile), JSON.stringify(result, null, 2));
+      job.status = "done";
+    } catch (err) {
+      job.status = "failed";
+      job.error = String(err instanceof Error ? err.message : err).slice(0, 300);
+      logger.error(`site check crashed for ${site}`, err);
+    } finally {
+      job.finishedAt = new Date().toISOString();
+    }
+  })();
+  res.status(202).json({ job });
+});
+
+// How the latest check of a website is going: GET /check-site/status?site=example.co.uk
+app.get("/check-site/status", (req, res) => {
+  const site = String(req.query.site ?? "").toLowerCase().replace(/^www\./, "");
+  const job = siteJobs.get(site);
+  if (!job) {
+    res.status(404).json({ error: "No design check of this website since the tester started" });
+    return;
+  }
+  res.json({ job: { ...job, messages: job.messages.slice(-30) } });
+});
+
+// The app saved the result: { site }
+app.post("/check-site/saved", (req, res) => {
+  const job = siteJobs.get(String(req.body?.site ?? "").toLowerCase().replace(/^www\./, ""));
+  if (job) job.saved = true;
+  res.json({ ok: !!job });
+});
+
+// Stop: { site } - the page it is on is finished, nothing else is opened
+app.post("/check-site/cancel", (req, res) => {
+  const job = siteJobs.get(String(req.body?.site ?? "").toLowerCase().replace(/^www\./, ""));
+  if (!job || job.status !== "running") {
+    res.status(404).json({ error: "No design check running for this website" });
+    return;
+  }
+  job.cancelled = true;
+  res.json({ cancelled: true });
+});
+
+// ---------------------------------------------------------------------------
+// Pricing and conditions check (see pricing.ts): one desktop walk per rule path and
+// per disqualify case of the funnel's rules file, each following that path's answers.
+// Prices are compared in code only. In safe mode a price shown after the submit can't
+// be reached: that path is "not tested".
+// ---------------------------------------------------------------------------
+interface PricingJob {
+  id: string;
+  funnelKey: string;
+  status: "running" | "done" | "failed";
+  messages: string[];
+  startedAt: string;
+  finishedAt?: string;
+  reportFile?: string;
+  error?: string;
+  cancelled?: boolean;
+  saved?: boolean;
+}
+const pricingJobs = new Map<string, PricingJob>(); // by funnel URL (host + path)
+const funnelKeyOf = (url: string) => {
+  const u = new URL(url);
+  return `${u.hostname.replace(/^www\./, "")}${u.pathname}`.toLowerCase().replace(/\/+$/, "");
+};
+
+// Which rules file a funnel uses: GET /pricing-rules?url=
+app.get("/pricing-rules", (req, res) => {
+  const found = rulesFor(String(req.query.url ?? ""));
+  res.json(
+    found
+      ? { file: found.file, funnel: found.rules.funnel, paths: found.rules.paths.map((p) => p.name), disqualify: (found.rules.disqualify ?? []).map((p) => p.name) }
+      : null
+  );
+});
+
+// Start: { url (the funnel), startUrl?, entryHint?, name? }
+app.post("/pricing-check", (req, res) => {
+  let funnelUrl: string;
+  try {
+    funnelUrl = new URL(String(req.body?.url ?? "")).href;
+  } catch {
+    res.status(400).json({ error: "url must be the funnel's address" });
+    return;
+  }
+  const found = rulesFor(funnelUrl);
+  if (!found) {
+    res.status(404).json({ error: "This funnel has no pricing rules yet (tester/pricing-rules/, see example.json)" });
+    return;
+  }
+  const key = funnelKeyOf(funnelUrl);
+  if (pricingJobs.get(key)?.status === "running") {
+    res.status(409).json({ error: "A pricing check is running for this funnel already", job: pricingJobs.get(key) });
+    return;
+  }
+  const startUrl = typeof req.body?.startUrl === "string" ? req.body.startUrl : funnelUrl;
+  const entryHint = typeof req.body?.entryHint === "string" ? req.body.entryHint : undefined;
+  const name = String(req.body?.name ?? found.rules.funnel).slice(0, 80);
+  const job: PricingJob = { id: `${new Date().toISOString().replace(/[:.]/g, "-")}-pricing`, funnelKey: key, status: "running", messages: [], startedAt: new Date().toISOString() };
+  pricingJobs.set(key, job);
+  const cases = [
+    ...found.rules.paths.map((p) => ({ rule: p, kind: "path" as const })),
+    ...(found.rules.disqualify ?? []).map((p) => ({ rule: p, kind: "disqualify" as const })),
+  ];
+  (async () => {
+    const rows: PathCheck[] = [];
+    try {
+      for (const [i, c] of cases.entries()) {
+        if (job.cancelled) break;
+        job.messages.push(`${i + 1} of ${cases.length}: ${c.rule.name} (${c.rule.answers.join(" → ")})`);
+        const status = newViewportRunStatus();
+        await oneTestPerSite(startUrl, (note) => job.messages.push(note), async () => {
+          await runOneViewport(startUrl, `${name} pricing`, "desktop", status, entryHint, () => !!job.cancelled, false, Math.floor(Math.random() * 2 ** 31), c.rule.answers);
+        });
+        if (!status.reportFile) {
+          rows.push({ name: c.rule.name, answers: c.rule.answers, kind: c.kind, verdict: "not tested", expected: "-", actual: status.error ?? "the walk didn't finish", notes: [] });
+          continue;
+        }
+        const [report] = JSON.parse(readFileSync(path.join(REPORT_DIR, status.reportFile), "utf-8"));
+        const row = checkPath(found.rules, c.rule, c.kind, {
+          completed: !!report.completed,
+          failure: report.failure ?? null,
+          answers: report.diagnostics?.answerPath ?? [],
+          steps: report.steps ?? [],
+          answerSteps: report.answerSteps ?? [],
+          allAnswers: report.allAnswers,
+          deadEndAnswers: report.deadEndAnswers,
+        });
+        rows.push(row);
+        job.messages.push(`${c.rule.name}: ${row.verdict.toUpperCase()}${row.notes.length ? ` - ${row.notes[0]}` : ""}`);
+      }
+      mkdirSync(REPORT_DIR, { recursive: true });
+      job.reportFile = `pricing-check-${job.id}.json`;
+      const summary = {
+        funnel: found.rules.funnel,
+        funnelUrl,
+        rulesFile: found.file,
+        startedAt: job.startedAt,
+        finishedAt: new Date().toISOString(),
+        stopped: !!job.cancelled,
+        rows,
+        status: rows.some((r) => r.verdict === "fail") ? "fail" : rows.every((r) => r.verdict === "pass") && rows.length > 0 ? "pass" : "not tested",
+      };
+      writeFileSync(path.join(REPORT_DIR, job.reportFile), JSON.stringify(summary, null, 2));
+      job.status = "done";
+    } catch (err) {
+      job.status = "failed";
+      job.error = String(err instanceof Error ? err.message : err).slice(0, 300);
+      logger.error(`pricing check crashed for ${key}`, err);
+    } finally {
+      job.finishedAt = new Date().toISOString();
+    }
+  })();
+  res.status(202).json({ job });
+});
+
+// GET /pricing-check/status?url=<funnel>
+app.get("/pricing-check/status", (req, res) => {
+  let key: string;
+  try {
+    key = funnelKeyOf(String(req.query.url ?? ""));
+  } catch {
+    res.status(400).json({ error: "url must be the funnel's address" });
+    return;
+  }
+  const job = pricingJobs.get(key);
+  if (!job) {
+    res.status(404).json({ error: "No pricing check of this funnel since the tester started" });
+    return;
+  }
+  res.json({ job: { ...job, messages: job.messages.slice(-30) } });
+});
+
+// The app saved the result: { url }
+app.post("/pricing-check/saved", (req, res) => {
+  try {
+    const job = pricingJobs.get(funnelKeyOf(String(req.body?.url ?? "")));
+    if (job) job.saved = true;
+    res.json({ ok: !!job });
+  } catch {
+    res.status(400).json({ error: "url must be the funnel's address" });
+  }
+});
+
 const batchStatuses = new Map<string, BatchStatus>();
 
 interface BatchItemInput {
@@ -674,12 +1064,13 @@ async function runOneViewport(
   name: string,
   viewport: "desktop" | "mobile",
   status: ViewportRunStatus,
-  phoneNumber?: string,
-  entryHint?: string,
-  shouldStop: () => boolean = () => false,
-  testFinalActions = true,
-  beforeTexting?: () => Promise<void>
-): Promise<void> {
+  entryHint: string | undefined,
+  shouldStop: () => boolean,
+  testFinalActions: boolean,
+  answerSeed: number,
+  // The answers the other device picked, to take the same path
+  followPath?: string[]
+): Promise<string[] | undefined> {
   if (shouldStop()) {
     status.status = "failed";
     status.error = "Stopped by user";
@@ -696,50 +1087,56 @@ async function runOneViewport(
   const screenshotDir = path.join(SCREENSHOT_ROOT, `${slugify(name)}-${timestamp}`);
   status.screenshotDir = screenshotDir;
   try {
-    // One walk, plus the bookkeeping on which numbers got their SMS codes
-    const walkWith = async (number: string | undefined, dir: string) => {
-      const walk = await walkFunnel(url, {
-        screenshotDir: dir,
-        viewport,
-        phoneNumber: number,
-        entryHint,
-        shouldStop,
-        testFinalActions,
-        numberAvailable: (n) => hasOtpBudget(n) && !blockedSince(n) && !numbersInUse.has(n),
-        onProgress: (msg) => status.messages.push(msg),
-        beforeTexting,
-      });
-      // Every number the site was asked to text a code to counts towards its daily
-      // limit - including the second number when the walk retried there
-      const otpNumbers = walk.otpNumbers?.length
-        ? walk.otpNumbers
-        : number && walk.steps.some((s) => /_otp\.png$/.test(s.screenshot))
-          ? [number]
-          : [];
-      otpNumbers.forEach(recordOtpUse);
-      recordSiteNumberOutcomes(url, walk.otpOutcomes);
-      noteFirewallBlock(url, walk.failure);
-      // The site's send-code request was refused by Twilio for this number: warn
-      if (number && walk.apiCalls.some((c) => /temporarily blocked by twilio|has been temporarily blocked/i.test(c))) {
-        recordBlockedNumber(number);
-      }
-      Object.entries(walk.otpOutcomes ?? {}).forEach(([n, outcome]) => outcome === "received" && clearBlockedNumber(n));
-      return walk;
-    };
-
-    const firstWalk = await walkWith(phoneNumber, screenshotDir);
-
-    // No second walk when the SMS code doesn't arrive: these are live client
-    // websites, and a re-run submits the form again (one more lead on the client's
-    // side). Each device submits once; a missing code is reported, not retried.
-    const result = firstWalk;
+    const otp = otpSessionFor(url, {
+      shouldStop,
+      onWaiting: (note) => {
+        status.waitingForOtpCapacity = note !== null;
+        if (note) logger.info(`${siteKey(url)} (${viewport}): ${note}`);
+        status.messages.push(note ?? "OTP capacity is free again - continuing");
+      },
+    });
+    // One walk per device, also when the SMS code doesn't arrive: these are live client
+    // websites, and a second walk would submit the form again (one more lead)
+    const result = await walkFunnel(url, {
+      screenshotDir,
+      viewport,
+      otp,
+      entryHint,
+      shouldStop,
+      testFinalActions,
+      answerSeed,
+      followPath,
+      onProgress: (msg) => status.messages.push(msg),
+      // Only with FUNNEL_SITE_NUMBER_GAP_MIN: wait out what's left of the gap
+      beforeTexting: async (number) => {
+        const ago = siteTextedAgoMs(url, number);
+        const waitMs = SITE_NUMBER_GAP_MIN * 60_000 - ago;
+        if (waitMs <= 0) return;
+        status.messages.push(
+          `Waiting ${Math.ceil(waitMs / 60_000)} min before sending the details - this site texted ${number} ${Math.floor(ago / 60_000)} min ago, and a second code that soon can be refused`
+        );
+        for (const until = Date.now() + waitMs; Date.now() < until && !shouldStop(); ) {
+          await new Promise((r) => setTimeout(r, Math.min(5000, until - Date.now())));
+        }
+      },
+    });
+    recordSiteNumberOutcomes(url, result.otpOutcomes);
+    noteFirewallBlock(url, result.failure);
+    // The site's send-code request was refused by Twilio's Fraud Guard for this number: warn
+    const refusedNumber = result.diagnostics.otpNumber;
+    if (refusedNumber && result.apiCalls.some((c) => /temporarily blocked by twilio|has been temporarily blocked/i.test(c))) {
+      recordBlockedNumber(refusedNumber);
+    }
+    Object.entries(result.otpOutcomes ?? {}).forEach(([n, outcome]) => outcome === "received" && clearBlockedNumber(n));
 
     mkdirSync(REPORT_DIR, { recursive: true });
     const reportFile = `${timestamp}.json`;
-    writeFileSync(path.join(REPORT_DIR, reportFile), JSON.stringify([{ name, ...result }], null, 2));
+    // Saved with the test phone numbers as labels (the server already used the real ones above)
+    writeFileSync(path.join(REPORT_DIR, reportFile), hideStripeSecrets(hideNumbers(JSON.stringify([{ name, ...result }], null, 2))));
     status.status = "completed";
     status.reportFile = reportFile;
     status.completed = result.completed;
+    return result.diagnostics.answerPath;
   } catch (err) {
     status.status = "failed";
     status.error = `Walk crashed: ${err}`;
@@ -760,27 +1157,21 @@ app.post("/run-batch", (req, res) => {
   // false = finish each walk as soon as the form is submitted (see walkFunnel)
   const testFinalActions = req.body?.testFinalActions !== false;
 
-  // Every number has used today's SMS budget: don't start, rather than risk them
-  const configuredNumbers = activeTestNumbers();
-  if (configuredNumbers.length > 0 && !configuredNumbers.some(hasOtpBudget)) {
-    res.status(429).json({
-      error: `All test phone numbers have received today's limit of ${OTP_DAILY_LIMIT} SMS codes each. To protect them from being blocked, funnel tests start again tomorrow (limit set by FUNNEL_OTP_DAILY_LIMIT).`,
-    });
-    return;
-  }
-  // Every number is blocked by Twilio or used up: don't start. Sending to a blocked
-  // number anyway only makes Twilio keep it blocked for longer.
-  if (configuredNumbers.length > 0 && !configuredNumbers.some((n) => hasOtpBudget(n) && !blockedSince(n))) {
-    const freeAt = configuredNumbers
-      .map((n) => blockedSince(n))
+  // Every number is blocked by Twilio or has reached its daily cap: don't start, as
+  // waiting wouldn't help for hours. Numbers at the 10-minute limit don't stop a test -
+  // it waits for them. (In safe mode no codes are asked for, so nothing to check.)
+  const pool = getOtpPool().status();
+  if (liveSubmitAllowed() && pool.length > 0 && pool.every((n) => blockedSince(n.number) || n.reason === "daily")) {
+    const freeAt = pool
+      .map((n) => blockedSince(n.number))
       .filter((at): at is string => !!at)
       .map((at) => new Date(at).getTime() + BLOCK_SHOWN_HOURS * 3600_000)
       .sort((a, b) => a - b)[0];
     const when = freeAt
       ? ` The first one is tried again at ${new Date(freeAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}.`
-      : "";
+      : " They are free again tomorrow.";
     res.status(429).json({
-      error: `No test phone number can receive SMS codes right now (blocked by Twilio or today's limit reached), so tests are paused to let the block lift.${when}`,
+      error: `No test phone number can receive SMS codes right now (blocked by Twilio or today's limit reached), so tests are paused.${when}`,
     });
     return;
   }
@@ -798,101 +1189,33 @@ app.post("/run-batch", (req, res) => {
   };
   batchStatuses.set(batchId, batch);
 
-  // One parallel lane per Twilio number, each lane keeping its own number
-  // for every site it tests: sites alternate between lanes (1, 3, 5... on
-  // the first number; 2, 4, 6... on the second), so 10 sites run as two
-  // lanes of 5 in roughly half the time, and two runs waiting on an OTP at
-  // the same moment can never read each other's code. Within a lane, sites
-  // run one at a time, desktop first then mobile. Each viewport submits the
-  // form for real, so "both" creates two real leads per site.
-  const numbers = activeTestNumbers();
-  const laneCount = Math.max(1, Math.min(numbers.length, batch.items.length));
-  // One lane runs everything one after another, so no two runs ever wait on an
-  // OTP at the same moment - safe to take the next number in turn for each run.
-  // Without this, a one-site batch (how the uptime app sends every test) always
-  // used the first number and the others were never used.
-  // ...skipping any number that has used up today's SMS budget, and any number
-  // this website's SMS codes have recently stopped reaching
-  const numberFor = (lane: number, url: string) => {
-    if (laneCount !== 1 || numbers.length <= 1) return numbers[lane];
-    const start = nextBatchNumberIndex++;
-    const inTurn = numbers.map((_, k) => numbers[(start + k) % numbers.length]);
-    // A number Twilio has blocked is never used while the block lasts, for any site
-    const free = (n: string) => hasOtpBudget(n) && !blockedSince(n);
-    // (/run-batch refuses to start when no number is free, so a blocked number is
-    // only ever used if it became blocked after the batch started)
-    const chosen =
-      inTurn.find((n) => free(n) && !siteAvoidsNumber(url, n) && !siteTextedRecently(url, n)) ??
-      inTurn.find((n) => free(n) && !siteAvoidsNumber(url, n)) ??
-      inTurn.find((n) => free(n)) ??
-      inTurn[0];
-    if (chosen !== inTurn[0]) {
-      const why = blockedSince(inTurn[0])
-        ? "blocked by Twilio"
-        : !hasOtpBudget(inTurn[0])
-          ? "used up today's SMS codes"
-          : siteAvoidsNumber(url, inTurn[0])
-            ? "this site's SMS codes stopped arriving there"
-            : `this site texted it in the last ${SITE_NUMBER_GAP_MIN} min`;
-      logger.info(`${siteKey(url)}: skipping ${inTurn[0]} (${why}) - using ${chosen}`);
-    }
-    return chosen;
-  };
+  // One site after another, so they all use the same test number until it reaches its
+  // limit. (Batches started at the same time still get different numbers: a number is
+  // reserved for one run at a time, so no run can read another run's code.)
   (async () => {
-    await Promise.all(
-      Array.from({ length: laneCount }, async (_, lane) => {
-        for (let i = lane; i < batch.items.length; i += laneCount) {
-          batch.currentIndex = i;
-          const item = batch.items[i];
-          // Each device runs on a number reserved for it until its walk ends
-          const runDevice = async (viewport: Viewport, number: string | undefined) => {
-            // Every number was texted by this site in the last few minutes (numberFor
-            // picks one that wasn't when it can): the test starts straight away, and
-            // only the step that makes the site text the number waits out what's left
-            // of the gap - the landing page and the questions before it take minutes
-            // anyway. Too soon, and the site refuses the code and the form hangs.
-            const beforeTexting = async () => {
-              const ago = number ? siteTextedAgoMs(item.url, number) : Infinity;
-              if (!number || ago >= SITE_NUMBER_GAP_MIN * 60_000) return;
-              const waitMs = SITE_NUMBER_GAP_MIN * 60_000 - ago;
-              const note = `Waiting ${Math.ceil(waitMs / 60_000)} min before sending the details - this site texted ${number} ${Math.floor(ago / 60_000)} min ago, and a second code that soon can be refused`;
-              logger.info(`${siteKey(item.url)} (${viewport}): ${note}`);
-              item.runs[viewport]!.messages.push(note);
-              for (const until = Date.now() + waitMs; Date.now() < until && !batch.cancelled; ) {
-                await new Promise((r) => setTimeout(r, Math.min(5000, until - Date.now())));
-              }
-            };
-            if (number) numbersInUse.add(number);
-            try {
-              await runOneViewport(item.url, item.name, viewport, item.runs[viewport]!, number, item.entryHint, () => !!batch.cancelled, testFinalActions, beforeTexting);
-            } finally {
-              if (number) numbersInUse.delete(number);
-            }
-          };
-          await oneTestPerSite(
-            item.url,
-            (note) => {
-              logger.info(`${siteKey(item.url)}: ${note}`);
-              viewports.forEach((v) => item.runs[v]!.messages.push(note));
-            },
-            async () => {
-              const first = numberFor(lane, item.url);
-              // A second free number, different from the first, for the other device
-              const free = (n: string) => n !== first && hasOtpBudget(n) && !blockedSince(n);
-              const second = numbers.find((n) => free(n) && !siteAvoidsNumber(item.url, n)) ?? numbers.find(free);
-              if (PARALLEL_DEVICES && laneCount === 1 && viewports.length === 2 && first && second) {
-                logger.info(`${siteKey(item.url)}: testing desktop (${first}) and mobile (${second}) at the same time`);
-                await Promise.all([runDevice(viewports[0], first), runDevice(viewports[1], second)]);
-              } else {
-                for (const [k, viewport] of viewports.entries()) {
-                  await runDevice(viewport, k === 0 ? first : numberFor(lane, item.url));
-                }
-              }
-            }
-          );
+    for (let i = 0; i < batch.items.length; i++) {
+      batch.currentIndex = i;
+      const item = batch.items[i];
+      // Shared by both devices, so they pick the same answers
+      const answerSeed = Math.floor(Math.random() * 2 ** 31);
+      const runDevice = (viewport: Viewport, followPath?: string[]) =>
+        runOneViewport(item.url, item.name, viewport, item.runs[viewport]!, item.entryHint, () => !!batch.cancelled, testFinalActions, answerSeed, followPath);
+      await oneTestPerSite(
+        item.url,
+        (note) => {
+          logger.info(`${siteKey(item.url)}: ${note}`);
+          viewports.forEach((v) => item.runs[v]!.messages.push(note));
+        },
+        async () => {
+          if (PARALLEL_DEVICES && viewports.length === 2) {
+            await Promise.all(viewports.map((v) => runDevice(v)));
+            return;
+          }
+          let answers: string[] | undefined;
+          for (const viewport of viewports) answers = (await runDevice(viewport, answers)) ?? answers;
         }
-      })
-    );
+      );
+    }
     batch.currentIndex = batch.items.length;
     batch.done = true;
   })();
@@ -1090,13 +1413,14 @@ app.get("/check-ui-batch/:batchId/status", (req, res) => {
 });
 
 app.listen(PORT, () => {
-  const twilioNumberCount = activeTestNumbers().length;
+  const twilioNumberCount = getOtpPool().numbers().length;
   logger.info(`funnel-tester-backend listening on port ${PORT}`, {
     openaiConfigured: !!process.env.OPENAI_API_KEY,
     twilioConfigured: !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && twilioNumberCount),
     twilioNumberCount,
     allowedOrigins: ALLOWED_ORIGINS,
     apiKeyRequired: !!API_KEY,
+    liveSubmit: liveSubmitAllowed(),
   });
 });
 

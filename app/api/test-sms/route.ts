@@ -123,7 +123,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("SMS test error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Settings · Test SMS") },
       { status: 500 }
     );
   }

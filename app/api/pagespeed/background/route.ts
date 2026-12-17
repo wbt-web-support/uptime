@@ -83,6 +83,6 @@ export async function POST(request: NextRequest) {
     });
   } catch (error: any) {
     console.error("Background PageSpeed API route error:", error);
-    return NextResponse.json({ error: apiErrorMessage(error) }, { status: 500 });
+    return NextResponse.json({ error: apiErrorMessage(error, "PageSpeed · Background check") }, { status: 500 });
   }
 }

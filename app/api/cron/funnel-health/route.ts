@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/utils/pagespeed";
 import { runFunnelHealthCheck } from "@/utils/funnel-health";
+import { apiErrorMessage } from "@/utils/api-error";
 
 // Daily no-submit check of every quote funnel (see utils/funnel-health.ts): page
 // loads, quote form shows, GTM, postcode lookup, Stripe key, phone links. Nothing
@@ -73,6 +74,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ checked: results, still_due: due.length - batch.length });
   } catch (err: any) {
     console.error("[cron/funnel-health]", err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: apiErrorMessage(err, "Scheduled · Daily funnel page check") }, { status: 500 });
   }
 }

@@ -5,7 +5,14 @@
   "description": "Standalone backend for Funnel Tester - AI-driven funnel walker API (run/reports/screenshot), meant for an always-on host (Railway/Docker), not serverless.",
   "scripts": {
     "dev": "tsx watch --include \"src/**/*.ts\" src/server.ts",
-    "start": "tsx src/server.ts"
+    "start": "tsx src/server.ts",
+    "test:qa": "tsx test/qaFlow.test.ts",
+    "test:phone": "tsx test/phoneMask.test.ts",
+    "test:pricing": "tsx test/pricing.test.ts",
+    "test:site": "tsx test/siteCheck.test.ts",
+    "test:catalog": "tsx test/issueCatalog.test.ts",
+    "test:form": "tsx test/formCases.test.ts",
+    "test": "tsx test/issueCatalog.test.ts && tsx test/formCases.test.ts && tsx test/phoneMask.test.ts && tsx test/siteCheck.test.ts && tsx test/pricing.test.ts && tsx test/qaFlow.test.ts"
   },
   "dependencies": {
     "cors": "2.8.6",

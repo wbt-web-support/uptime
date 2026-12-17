@@ -201,7 +201,7 @@ export async function GET(request: NextRequest) {
     console.error("Monitoring error:", error);
     
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Scheduled · Uptime monitor") },
       { status: 500 }
     );
   }

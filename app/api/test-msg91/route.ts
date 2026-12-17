@@ -90,7 +90,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("MSG91 test error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Settings · Test MSG91 SMS") },
       { status: 500 }
     );
   }

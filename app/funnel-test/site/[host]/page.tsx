@@ -6,9 +6,17 @@ import { useParams } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import { Skeleton } from "@/components/ui/skeleton";
 import { FunnelReportView } from "@/components/FunnelReportView";
-import { AlertCircle, AlertTriangle, ArrowLeft, ChevronDown, ChevronUp, ExternalLink, Monitor, Play, RefreshCw, Smartphone, Square, X } from "lucide-react";
+import { DesignCheck } from "@/components/funnel-test/DesignCheck";
+import { QaPanel } from "@/components/funnel-test/QaPanel";
+import { LiveRunPanel, type LiveRuns } from "@/components/funnel-test/LiveRunPanel";
+import PricingPanel from "@/components/funnel-test/PricingPanel";
+import FullQaReport from "@/components/funnel-test/FullQaReport";
+import { IssueFilterTabs, IssueList, issueCounts, type IssueFilter } from "@/components/funnel-test/IssueList";
+import { useKnownIssues } from "@/utils/known-issues";
+import { deviceFailing, deviceIssues, deviceKnownOnly, type DeviceResultLike, type SiteIssue } from "@/utils/site-issues";
+import { AlertCircle, ArrowLeft, ChevronDown, ChevronUp, ExternalLink, Monitor, Play, RefreshCw, Search, Smartphone, Square, X } from "lucide-react";
 import { apiErrorMessage } from "@/utils/api-error";
-import { deriveStages, explainFailure, GTM_MISSING, gtmMissing, OWNER_LABEL, STAGES, type ProblemOwner, type StageState } from "@/utils/funnel-report";
+import { deriveStages, explainFailure, onlySafeStops, SAFE_STOP_WORDS, STAGES, type StageState } from "@/utils/funnel-report";
 import { isChooserFunnel } from "@/utils/funnel-discovery";
 import type { HealthResult } from "@/utils/funnel-health";
 
@@ -17,7 +25,15 @@ import type { HealthResult } from "@/utils/funnel-health";
 // failed. Each step-by-step report opens right here, under the funnel it belongs to.
 
 type Device = "desktop" | "mobile";
-const DEVICES: Device[] = ["desktop", "mobile"];
+const DEVICES: Device[] = ["mobile", "desktop"];
+// The device choice made at the top of the Funnel Test page
+const chosenDevices = (): Device[] => {
+  try {
+    const saved = localStorage.getItem("funnel-test-devices");
+    if (saved === "mobile" || saved === "desktop") return [saved];
+  } catch {}
+  return DEVICES;
+};
 const DEVICE_LABEL: Record<Device, string> = { desktop: "Desktop", mobile: "Mobile" };
 const DEVICE_ICON = { desktop: Monitor, mobile: Smartphone };
 // A landing page check younger than this is reused by Run test, not repeated
@@ -34,6 +50,8 @@ interface DeviceResult {
   otp_seen?: boolean;
   email_note?: string | null;
   gtm_found?: boolean | null;
+  // Prices read during the walk (see components/funnel-test/PricingPanel.tsx)
+  pricing?: { status: string; rulesFile: string | null; path: string | null; notes: string[]; finalPriceText: string | null; answers?: string[] } | null;
 }
 
 // One past test, as saved by utils/funnel-tester.ts (kind "history")
@@ -76,15 +94,6 @@ interface Funnel {
   // false = switched off: never tested. Missing until the test_enabled migration has been run.
   test_enabled?: boolean | null;
 }
-
-// Whose problem a failure is, as a coloured tag
-const OWNER_BADGE: Record<ProblemOwner, string> = {
-  website: "bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300",
-  tester: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300",
-  setup: "bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-300",
-  unclear: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300",
-  stopped: "bg-muted text-muted-foreground",
-};
 
 const hostOf = (url: string) => {
   try {
@@ -172,11 +181,12 @@ function StagePill({ state, label }: { state: StageState | null; label: string }
     failed: { tone: "red", word: "Failed" },
     none: null,
     pending: null,
+    safe: null,
     unknown: null,
   };
   const l = look[state];
   if (!l) {
-    const word = state === "none" ? "Not needed" : state === "pending" ? "Not reached" : "Run again";
+    const word = state === "none" ? "Not needed" : state === "pending" ? "Not reached" : state === "safe" ? SAFE_STOP_WORDS : "Run again";
     return <span className="text-muted-foreground" title={label}>{word}</span>;
   }
   return (
@@ -199,20 +209,15 @@ function SummaryCard({ label, value, tone, note }: { label: string; value: strin
   );
 }
 
-// Something on one device's test that needs a look; chips = the products it affects
-interface Issue {
-  title: string;
-  desc?: string;
-  chips?: string[];
-  owner?: ProblemOwner;
-  count: number;
-}
 
 export default function SiteReportPage() {
   const params = useParams<{ host: string }>();
   const host = decodeURIComponent(params.host ?? "").toLowerCase();
   const supabase = useMemo(() => createClient(), []);
   const [funnels, setFunnels] = useState<Funnel[] | null>(null);
+  // Known issues (Mark as known) for this website, and which issues the page shows
+  const knownApi = useKnownIssues([host]);
+  const [issueFilter, setIssueFilter] = useState<IssueFilter>("active");
   const [history, setHistory] = useState<Record<string, HistoryEntry[]>>({});
   // Latest daily no-submit check per funnel
   const [health, setHealth] = useState<Record<string, HealthResult>>({});
@@ -337,9 +342,41 @@ export default function SiteReportPage() {
     load();
   }, [load]);
 
+  // "Find more funnels": looks through this website from its homepage for quote funnels
+  // that aren't listed yet (boiler, solar, EV...) and adds them. Reads pages only.
+  const [finding, setFinding] = useState(false);
+  const [findNote, setFindNote] = useState("");
+  const findMoreFunnels = async () => {
+    setFinding(true);
+    setFindNote("");
+    try {
+      const domainId = funnels?.find(f => f.domain_id)?.domain_id;
+      const name = (funnels?.[0]?.name ?? host).split(" - ")[0];
+      const res = await fetch("/api/funnels/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(domainId ? { domainId } : { site: { name, url: `https://${host}/` } }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+      const added: { name: string }[] = data.added ?? [];
+      setFindNote(
+        added.length
+          ? `Added ${added.length} funnel${added.length === 1 ? "" : "s"}: ${added.map(a => a.name.split(" - ").slice(1).join(" - ") || a.name).join(", ")}`
+          : "No new funnels found: every quote funnel linked from this website is already listed."
+      );
+      await load();
+    } catch (err) {
+      setFindNote(apiErrorMessage(err));
+    }
+    setFinding(false);
+  };
+
   // Run one funnel again from here - both devices, or just the one that failed.
   // Each device fills in and sends the form for real, so it asks first.
   const [testMessages, setTestMessages] = useState<Record<string, string>>({});
+  // Each running test's live view per device (progress, latest screenshot, step log)
+  const [testLive, setTestLive] = useState<Record<string, LiveRuns>>({});
   const [stopping, setStopping] = useState<string | null>(null);
   // The funnel whose landing page "Get a quote" buttons are being checked before its test
   const [uiChecking, setUiChecking] = useState<string | null>(null);
@@ -388,6 +425,28 @@ export default function SiteReportPage() {
     return false;
   };
 
+  // The landing page check on its own: its design and quote buttons, nothing sent
+  const checkDesign = async (f: Funnel | undefined) => {
+    if (!f) return;
+    setSaveError("");
+    stoppedRef.current = false;
+    failedPolls.current = 0;
+    setUiChecking(f.id);
+    setTestMessages(prev => ({ ...prev, [f.id]: "Checking the landing page's design and quote buttons (desktop and mobile)..." }));
+    try {
+      await checkLandingPage(f);
+    } catch (err) {
+      setSaveError(`Couldn't check the landing page: ${apiErrorMessage(err)}`);
+    } finally {
+      setUiChecking(null);
+      setTestMessages(prev => {
+        const { [f.id]: _, ...rest } = prev;
+        return rest;
+      });
+      await load();
+    }
+  };
+
   const startTest = async (f: Funnel, devices: Device[]) => {
     setSaveError("");
     // One test at a time across every website: the two test phone numbers are shared,
@@ -401,12 +460,12 @@ export default function SiteReportPage() {
       setSaveError(`"${running[0].name}" is being tested right now. One test runs at a time (the test phone numbers are shared) - wait for it to finish, then press Run test again.`);
       return;
     }
-    const where = devices.length === 2 ? "on desktop and then mobile" : `on ${devices[0]} only`;
+    const where = devices.length === 2 ? "on mobile and then desktop" : `on ${devices[0]} only`;
     const leads = `${devices.length} real lead${devices.length === 1 ? "" : "s"}`;
     const last = f.test_finished_at ? `\n\nLast tested ${shortDate(f.test_finished_at)}.` : "";
     if (
       !window.confirm(
-        `Test "${serviceLabel(f)}" ${where}?\n\n1. Every "Get a quote" button on the landing page is clicked, on desktop and mobile (nothing is sent) - skipped if it was checked in the last ${LANDING_CHECK_REUSE_MIN} minutes.\n2. Then the form is filled in and sent for real - ${leads} on the client's site, plus any thank-you page forms (Save quote, Book...).${last}`
+        `Test "${serviceLabel(f)}" ${where}?\n\n1. Every "Get a quote" button on the landing page is clicked, on desktop and mobile (nothing is sent) - skipped if it was checked in the last ${LANDING_CHECK_REUSE_MIN} minutes.\n2. Then the form is filled in. In safe mode it stops before sending, so no lead is created. With live submits switched on in the tester it is sent for real - ${leads} on the client's site, plus any thank-you page forms (Save quote, Book...).${last}`
       )
     )
       return;
@@ -421,29 +480,20 @@ export default function SiteReportPage() {
         !!f.ui_checked_at &&
         Date.now() - new Date(f.ui_checked_at).getTime() < LANDING_CHECK_REUSE_MIN * 60_000 &&
         DEVICES.every(d => f.ui_results?.[d] && !f.ui_results[d]!.error);
-      let finished = true;
-      if (!recentCheck) {
-        setUiChecking(f.id);
-        setTestMessages(prev => ({ ...prev, [f.id]: "Checking every \"Get a quote\" button on the landing page (desktop and mobile)..." }));
-        try {
-          finished = await checkLandingPage(f);
-        } catch (err) {
-          // The landing page check is extra: if it can't run, the funnel test still does
-          setSaveError(`Couldn't check the landing page buttons (${apiErrorMessage(err)}) - testing the funnel anyway.`);
-        }
-        setUiChecking(null);
-        await load();
-      }
-      if (!finished) return;
+      // The server runs the whole test (landing check first, then the quote form) and
+      // saves the result even if this page is closed; the page only follows along
       const res = await fetch("/api/funnels/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ funnelId: f.id, viewports: devices, withUiCheck: false, ignoreCooldown: true }),
+        body: JSON.stringify({ funnelId: f.id, viewports: devices, landingCheck: !recentCheck, withUiCheck: false, ignoreCooldown: true }),
       });
       const body = await res.json();
       if (!res.ok) throw new Error(res.status === 401 ? "Your session has expired. Please sign in again." : body.error);
       setFunnels(prev => prev?.map(x => (x.id === f.id ? { ...x, test_status: "running", test_started_at: body.started_at } : x)) ?? prev);
-      setTestMessages(prev => ({ ...prev, [f.id]: "Starting..." }));
+      setTestMessages(prev => ({
+        ...prev,
+        [f.id]: recentCheck ? "Starting..." : "Checking every \"Get a quote\" button on the landing page first (desktop and mobile)...",
+      }));
     } catch (err: any) {
       setSaveError(apiErrorMessage(err));
     } finally {
@@ -471,6 +521,29 @@ export default function SiteReportPage() {
     }
   };
 
+  // Tests can be started somewhere else (the Funnel Test list runs a website's funnels one
+  // by one): every 10 seconds, look at this website's test states and reload when one
+  // changed, so a newly started test shows here (with its live view) without a reload.
+  const statusKey = (funnels ?? []).map(f => `${f.id}:${f.test_status ?? ""}:${f.test_finished_at ?? ""}`).sort().join(",");
+  useEffect(() => {
+    const ids = (funnels ?? []).map(f => f.id);
+    if (ids.length === 0) return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      if (document.hidden) return;
+      const { data } = await supabase.from("funnels").select("id, test_status, test_finished_at").in("id", ids);
+      if (cancelled || !data) return;
+      const now = data.map(f => `${f.id}:${f.test_status ?? ""}:${f.test_finished_at ?? ""}`).sort().join(",");
+      if (now !== statusKey) void load();
+    }, 10000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // statusKey stands for the funnels' test states; the list itself only matters through it
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [statusKey, supabase, load]);
+
   // Follow every test running on this website until it ends
   const runningIds = (funnels ?? []).filter(f => f.test_status === "running").map(f => f.id).join(",");
   useEffect(() => {
@@ -492,8 +565,13 @@ export default function SiteReportPage() {
           pollWorked();
           if (body.funnel.test_status === "running") {
             if (body.message) setTestMessages(prev => ({ ...prev, [id]: body.message }));
+            if (body.live) setTestLive(prev => ({ ...prev, [id]: body.live }));
           } else {
             setTestMessages(prev => {
+              const { [id]: _, ...rest } = prev;
+              return rest;
+            });
+            setTestLive(prev => {
               const { [id]: _, ...rest } = prev;
               return rest;
             });
@@ -556,20 +634,23 @@ export default function SiteReportPage() {
   // The landing page check is saved on whichever funnel ran it most recently
   const uiSource = funnels.filter(f => f.ui_results).sort((a, b) => (b.ui_checked_at ?? "").localeCompare(a.ui_checked_at ?? ""))[0];
   const lastTested = tested.map(f => f.test_finished_at).filter((d): d is string => !!d).sort().pop();
-  // Working only when every stage on every device worked (incl. Save quote and
-  // Checkout on the thank-you page); a form that went through but has a broken
-  // thank-you page button counts as not working
-  const anyStageFailed = (f: Funnel) =>
-    DEVICES.some(d => {
-      const r = f.test_results?.[d];
-      // (A missing Google Tag Manager is shown below each device, not counted here)
-      return !!r && Object.values(deriveStages(r)).includes("failed");
-    });
-  const failing = tested.filter(f => f.test_status === "failed" || f.test_status === "error" || (f.test_status === "passed" && anyStageFailed(f))).length;
-  const passing = tested.filter(f => f.test_status === "passed" && !anyStageFailed(f)).length;
+  // Every issue of one device's latest test, explained from the issue catalog
+  const issuesOfDevice = (f: Funnel, d: Device): SiteIssue[] =>
+    deviceIssues(f.test_results?.[d] as DeviceResultLike | undefined, d, { id: f.id, label: serviceLabel(f) });
+  const isKnown = (i: SiteIssue) => !!knownApi.find(host, i);
+  // Not working: a device whose test failed, or whose thank-you page buttons don't work,
+  // unless that problem is marked as known. Safe mode stopping before the submit isn't a
+  // problem, and a missing Google Tag Manager is listed but not counted.
+  const isFailing = (f: Funnel) => f.test_status !== "running" && !!f.test_status && DEVICES.some(d => deviceFailing(issuesOfDevice(f, d), isKnown));
+  // Would be failing, but every such problem is known: shown quiet, not red
+  const knownOnly = (f: Funnel) => !isFailing(f) && DEVICES.some(d => deviceKnownOnly(issuesOfDevice(f, d), isKnown));
+  const failing = tested.filter(isFailing).length;
+  const passing = tested.filter(f => !isFailing(f) && (f.test_status === "passed" || knownOnly(f))).length;
+  // Issue counts for the whole page (the Active / Known / All filter)
+  const pageIssueCounts = tested
+    .flatMap(f => DEVICES.map(d => issueCounts(issuesOfDevice(f, d), host, knownApi)))
+    .reduce((t, c) => ({ active: t.active + c.active, known: t.known + c.known }), { active: 0, known: 0 });
 
-  const isFailing = (f: Funnel) =>
-    f.test_status === "failed" || f.test_status === "error" || (f.test_status === "passed" && anyStageFailed(f));
   // When a failing funnel broke: the oldest failed test since it last worked
   const brokeSince = (f: Funnel) => {
     const entries = history[f.id] ?? [];
@@ -584,7 +665,9 @@ export default function SiteReportPage() {
       const since = brokeSince(f);
       return { text: since ? `Not working since ${shortDate(since)}` : "Not working", tone: "red" };
     }
+    if (knownOnly(f)) return { text: "Known issue · quiet", tone: "muted" };
     if (f.test_status === "passed") return { text: "Working", tone: "green" };
+    if (onlySafeStops(f)) return { text: `Form OK · ${SAFE_STOP_WORDS}`, tone: "muted" };
     return { text: "Not tested yet", tone: "muted" };
   };
   // Failing (and running) funnels first, then working, then not tested
@@ -621,45 +704,6 @@ export default function SiteReportPage() {
   // Summary card: spelling & grammar
   const grammar = uiSource?.ui_results?.desktop?.grammar_issues;
   const grammarToFix = Array.isArray(grammar) ? grammar.filter(g => g.status !== "fixed").length : 0;
-  // One device's problems, grouped: buttons failing the same way become one issue
-  // with the products as chips
-  const issuesOf = (r: DeviceResult): Issue[] => {
-    const issues: Issue[] = [];
-    const why = r.status !== "passed" ? explainFailure(r.failure, r.site_problem) : null;
-    if (why) issues.push({ title: why.title, desc: `How to fix: ${why.fix}`, owner: why.owner, count: 1 });
-    const buttons = r.results_buttons;
-    if (buttons?.list) {
-      const groups = new Map<string, { kind: string; note: string; names: string[] }>();
-      for (const b of buttons.list.filter(b => !b.ok)) {
-        const colon = b.label.indexOf(":");
-        const kind = colon > 0 ? b.label.slice(0, colon).trim() : b.label;
-        const name = colon > 0 ? b.label.slice(colon + 1).trim() : "";
-        const key = `${kind}|${b.note}`;
-        if (!groups.has(key)) groups.set(key, { kind, note: b.note, names: [] });
-        if (name) groups.get(key)!.names.push(name);
-      }
-      for (const g of Array.from(groups.values())) {
-        issues.push(
-          g.names.length > 1
-            ? { title: `"${g.kind}" - ${g.note}`, chips: g.names, count: g.names.length }
-            : { title: g.names[0] ? `${g.kind}: ${g.names[0]}` : g.kind, desc: g.note, count: 1 }
-        );
-      }
-    } else if (buttons && buttons.failed.length > 0) {
-      issues.push({ title: "Thank-you page buttons need a look", chips: buttons.failed, count: buttons.failed.length });
-    }
-    if (buttons?.payment_note && /test key/i.test(buttons.payment)) issues.push({ title: "Checkout", desc: buttons.payment_note, count: 1 });
-    if (gtmMissing(r)) {
-      issues.push({
-        title: GTM_MISSING,
-        desc: "How to fix: Add the site's Google Tag Manager container to the quote form page so leads are tracked.",
-        owner: "website",
-        count: 1,
-      });
-    }
-    return issues;
-  };
-
   // Landing page buttons with the same text, as one line: "GET A FREE QUOTE ×6"
   const groupQuoteButtons = (list: NonNullable<UiResult["quote_buttons"]>) => {
     const groups = new Map<string, { label: string; total: number; works: number; positions: Record<string, number>; to: Set<string>; problems: string[] }>();
@@ -697,10 +741,10 @@ export default function SiteReportPage() {
     ) : (
       <button
         type="button"
-        onClick={() => startTest(f, DEVICES)}
+        onClick={() => startTest(f, chosenDevices())}
         disabled={!on || uiChecking !== null}
         className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 text-xs font-semibold transition-colors hover:bg-muted disabled:opacity-50"
-        title={on ? "Test this funnel again: desktop, then mobile" : "Tick Include in tests to test this funnel"}
+        title={on ? "Test this funnel again on the device(s) chosen on the Funnel Test page" : "Tick Include in tests to test this funnel"}
       >
         <Play className="h-3.5 w-3.5 fill-current" /> Run test
       </button>
@@ -734,7 +778,11 @@ export default function SiteReportPage() {
             ) : (
               <span className="rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-800 dark:bg-violet-950 dark:text-violet-300">Added manually</span>
             )}
-            {lastTested && <span>Last tested {shortDate(lastTested)}</span>}
+            {funnels.some(f => f.test_status === "running") ? (
+              <span className="text-blue-700 dark:text-blue-400">Running...</span>
+            ) : (
+              lastTested && <span>Last tested {shortDate(lastTested)}</span>
+            )}
           </div>
         </div>
       </div>
@@ -784,8 +832,23 @@ export default function SiteReportPage() {
       {/* Every funnel: each device's stages, and what needs a look */}
       <section className="mb-10">
         <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-          <h2 className="text-lg font-semibold">Quote funnels</h2>
-          <span className="text-sm text-muted-foreground">Failing funnels first · passing checks are hidden until you expand them</span>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-lg font-semibold">Quote funnels</h2>
+            <button
+              type="button"
+              onClick={() => void findMoreFunnels()}
+              disabled={finding}
+              title="Look through this website from its homepage for quote funnels that aren't listed yet. Reads pages only: nothing is sent."
+              className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-sm hover:bg-muted disabled:opacity-50"
+            >
+              <Search className="h-3.5 w-3.5" /> {finding ? "Looking..." : "Find more funnels"}
+            </button>
+            {findNote && <span className="text-sm text-muted-foreground">{findNote}</span>}
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-sm text-muted-foreground">Failing funnels first · issues:</span>
+            <IssueFilterTabs value={issueFilter} onChange={setIssueFilter} counts={pageIssueCounts} />
+          </div>
         </div>
         <div className="space-y-4">
           {ordered.map(f => {
@@ -831,9 +894,9 @@ export default function SiteReportPage() {
                 )}
 
                 {f.test_status === "running" || uiChecking === f.id ? (
-                  <div className="border-t px-5 py-4 text-sm text-blue-700 dark:text-blue-300">
-                    {uiChecking === f.id ? "Checking the landing page first…" : "Testing right now…"}
-                    {testMessages[f.id] && <p className="mt-1 truncate text-xs" title={testMessages[f.id]}>{testMessages[f.id]}</p>}
+                  <div className="border-t px-5 py-4 text-sm">
+                    <p className="mb-2 font-medium text-blue-700 dark:text-blue-300">{uiChecking === f.id ? "Checking the landing page first…" : "Testing right now: live view"}</p>
+                    <LiveRunPanel live={testLive[f.id]} message={testMessages[f.id]} />
                   </div>
                 ) : !f.test_results ? (
                   <p className="border-t px-5 py-4 text-sm text-muted-foreground">
@@ -862,8 +925,9 @@ export default function SiteReportPage() {
                           const key = `${f.id}:${d}`;
                           const stages = r ? deriveStages(r) : null;
                           const buttons = r?.results_buttons;
-                          const issues = r ? issuesOf(r) : [];
-                          const issueCount = issues.reduce((n, i) => n + i.count, 0);
+                          const issues = issuesOfDevice(f, d);
+                          const counts = issueCounts(issues, host, knownApi);
+                          const issueCount = issueFilter === "active" ? counts.active : issueFilter === "known" ? counts.known : counts.active + counts.known;
                           const passed = buttons?.list?.filter(b => b.ok) ?? [];
                           return (
                             <Fragment key={d}>
@@ -929,33 +993,16 @@ export default function SiteReportPage() {
                                 <tr>
                                   <td colSpan={STAGES.length + 4} className="px-4 pb-3.5 pt-0">
                                     {issueCount > 0 && (
-                                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 dark:border-amber-800/70 dark:bg-amber-950/20">
-                                        <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
-                                          {DEVICE_LABEL[d]} · {issueCount} issue{issueCount === 1 ? "" : "s"} to look at
+                                      <div
+                                        className={`rounded-lg border px-4 py-3 ${
+                                          counts.active > 0 && issueFilter !== "known" ? "border-amber-300 bg-amber-50 dark:border-amber-800/70 dark:bg-amber-950/20" : "bg-muted/30"
+                                        }`}
+                                      >
+                                        <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                                          {DEVICE_LABEL[d]} · {counts.active} active issue{counts.active === 1 ? "" : "s"}
+                                          {counts.known > 0 ? ` · ${counts.known} known` : ""}
                                         </p>
-                                        <ul className="space-y-3">
-                                          {issues.map((issue, i) => (
-                                            <li key={i}>
-                                              <div className="flex flex-wrap items-center gap-2">
-                                                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                                                <span className="font-semibold text-amber-900 dark:text-amber-200">{issue.title}</span>
-                                                {issue.owner && (
-                                                  <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${OWNER_BADGE[issue.owner]}`}>{OWNER_LABEL[issue.owner]}</span>
-                                                )}
-                                              </div>
-                                              {issue.desc && <p className="ml-6 mt-0.5 text-sm text-muted-foreground">{issue.desc}</p>}
-                                              {issue.chips && (
-                                                <div className="ml-6 mt-1.5 flex flex-wrap gap-1.5">
-                                                  {issue.chips.map((c, j) => (
-                                                    <span key={j} className="rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-900/30 dark:text-amber-200">
-                                                      {c}
-                                                    </span>
-                                                  ))}
-                                                </div>
-                                              )}
-                                            </li>
-                                          ))}
-                                        </ul>
+                                        <IssueList issues={issues} site={host} api={knownApi} filter={issueFilter} />
                                       </div>
                                     )}
                                     {passed.length > 0 && (
@@ -1005,6 +1052,41 @@ export default function SiteReportPage() {
           })}
         </div>
       </section>
+
+      {/* Everything checked on this website, and what was not, in one report (utils/qa-report.ts) */}
+      <FullQaReport
+        host={host}
+        siteFunnelId={(uiSource ?? tested[0] ?? listed[0])?.id ?? null}
+        funnels={tested.map(f => ({ ...f, label: serviceLabel(f), issues: DEVICES.flatMap(d => issuesOfDevice(f, d)) }))}
+        isKnown={isKnown}
+        onChanged={load}
+      />
+
+      {/* QA test mode: test submits whose emails go only to the QA inbox (see README-QA-TEST-MODE.md) */}
+      <QaPanel
+        host={host}
+        known={knownApi}
+        funnels={tested.map(f => ({ id: f.id, label: serviceLabel(f), url: f.url, running: f.test_status === "running", test_results: f.test_results }))}
+        onRun={id => {
+          const f = tested.find(x => x.id === id);
+          if (f) void startTest(f, DEVICES);
+        }}
+      />
+
+      {/* Prices shown by each quote form: checked by code against its pricing rules */}
+      <PricingPanel
+        funnels={tested.map(f => ({ id: f.id, label: serviceLabel(f), url: f.url, running: f.test_status === "running", test_results: f.test_results }))}
+      />
+
+      {/* How the pages look: the landing page and every quote form step, per device */}
+      <DesignCheck
+        funnels={tested.map(f => ({ ...f, label: serviceLabel(f) }))}
+        landing={uiSource ? { ...uiSource, label: serviceLabel(uiSource) } : null}
+        checking={uiChecking !== null}
+        canCheck={!funnels.some(f => f.test_status === "running")}
+        onCheckLanding={() => checkDesign(uiSource ?? tested[0] ?? listed[0])}
+        siteFunnelId={(uiSource ?? tested[0] ?? listed[0])?.id ?? null}
+      />
 
       {/* Landing page: every "Get a quote" button clicked, grouped by its words */}
       <section>

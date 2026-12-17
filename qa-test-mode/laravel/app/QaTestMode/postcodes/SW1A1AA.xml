@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Saved answer for the QA postcode stub. Same shape as the 3xsoftware "bypostcode" reply.
+     Replace with a real saved reply from staging if the shape ever changes. -->
+<SearchResult>
+  <Summaries>
+    <Summary>
+      <Id>QA-SW1A1AA-1</Id>
+      <StreetAddress>Buckingham Palace</StreetAddress>
+      <Place>London</Place>
+    </Summary>
+    <Summary>
+      <Id>QA-SW1A1AA-2</Id>
+      <StreetAddress>1 The Mall</StreetAddress>
+      <Place>London</Place>
+    </Summary>
+  </Summaries>
+</SearchResult>

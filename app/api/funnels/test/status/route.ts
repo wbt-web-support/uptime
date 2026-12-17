@@ -32,7 +32,7 @@ export async function GET(request: NextRequest) {
     // testerOffline: the test is running on a tester this site can't reach (started
     // from the local app) - the page waits quietly instead of showing an error
     return NextResponse.json(
-      { error: apiErrorMessage(error), testerOffline: error?.code === "TESTER_OFFLINE" },
+      { error: apiErrorMessage(error, "Funnel Test · Test progress"), testerOffline: error?.code === "TESTER_OFFLINE" },
       { status: error?.code === "TESTER_OFFLINE" ? 503 : 500 }
     );
   }

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { checkAndSendExpiryAlerts } from '@/utils/email';
+import { apiErrorMessage } from "@/utils/api-error";
 
 // This endpoint can be called by a cron job to check for expiry alerts
 export async function GET(request: Request) {
@@ -27,7 +28,7 @@ export async function GET(request: Request) {
     console.error('Error checking expiry alerts:', error);
     
     return NextResponse.json(
-      { error: error.message || 'An unknown error occurred' },
+      { error: apiErrorMessage(error, "Domains · Expiry alerts") },
       { status: 500 }
     );
   }

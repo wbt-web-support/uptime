@@ -55,7 +55,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("Funnel check error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Funnel Test · Page check") },
       { status: 500 }
     );
   }

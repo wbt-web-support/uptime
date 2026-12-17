@@ -15,6 +15,6 @@ export async function GET() {
     }
     return NextResponse.json(await res.json());
   } catch (error: any) {
-    return NextResponse.json({ error: apiErrorMessage(error) }, { status: 500 });
+    return NextResponse.json({ error: apiErrorMessage(error, "Funnel Test · SMS usage") }, { status: 500 });
   }
 }

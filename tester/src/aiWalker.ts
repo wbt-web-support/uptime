@@ -11,6 +11,33 @@ import { chromium, type Browser, type Frame, type Page, type ConsoleMessage, typ
 import { mkdirSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { createOtpSession, getOtpPool, OtpCapacityError, type OtpSession } from "./otpPool";
+import {
+  blockerFromError,
+  bringIntoView,
+  classifyFailure,
+  dismissOverlay,
+  HUMAN_CHECK_VISIBLE_SCRIPT,
+  isTouch,
+  markTouch,
+  press,
+  pressCheckbox,
+  RunRecorder,
+  SAFE_STOP,
+  settled,
+  twilioErrorIn,
+  type RunDiagnostics,
+} from "./diagnostics";
+// QA test mode (see README-QA-TEST-MODE.md)
+import { currentIdentity, deepRedact, makeIdentity, newRunId, realFillValue, redactForAi, redactSecret, runWithIdentity, type QaIdentity } from "./qa/identity";
+import { checkSubmitGuard, type GuardResult } from "./qa/guard";
+import { DATALAYER_BINDING, DATALAYER_INIT_SCRIPT, QaRunRecorder } from "./qa/network";
+import { checkCapturedMessages, type MessageCheck } from "./qa/messageCheck";
+import { buildQaReport, type QaReport } from "./qa/report";
+import { fromAiStandIns, poolCores, toAiStandIns } from "./phoneMask";
+import { extractApiPrices, type ApiPriceItem, checkPricing, PRICE_SCRIPT, toStepPrices, type PricingResult, type StepPrices } from "./pricing";
+import { FALLBACK_POSTCODE, TEST_POSTCODE } from "./testPostcode";
+import { buildFormCases, looksLikeFormSend, probeBack, probeValidation, type FormCase, type ProbeBlock } from "./formCases";
 
 try {
   process.loadEnvFile(path.join(__dirname, "..", ".env.local"));
@@ -91,6 +118,13 @@ const OPENAI_MODEL = process.env.OPENAI_MODEL ?? "gpt-4o-mini";
  * "TypeError: fetch failed" on step 22 aborted an otherwise healthy walk.
  */
 async function openAiFetch(init: RequestInit): Promise<Response> {
+  // QA submit runs: the AI only ever sees the ordinary placeholder email, never the secret one
+  const identity = currentIdentity();
+  // The test phone numbers become stand-ins (see phoneMask.ts); the AI's answer gets the
+  // real numbers back, so the rest of the walker works on the real number as before
+  if (typeof init.body === "string") {
+    init = { ...init, body: toAiStandIns(identity ? redactForAi(init.body, identity) : redactSecret(init.body)) };
+  }
   const attempts = 3;
   for (let attempt = 1; ; attempt++) {
     try {
@@ -99,7 +133,8 @@ async function openAiFetch(init: RequestInit): Promise<Response> {
         await new Promise((r) => setTimeout(r, 1000 * attempt));
         continue;
       }
-      return res;
+      const text = fromAiStandIns(await res.text());
+      return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
     } catch (err) {
       if (attempt >= attempts) throw err;
       await new Promise((r) => setTimeout(r, 1000 * attempt));
@@ -131,35 +166,21 @@ const MAX_WAIT_RETRIES = 5;
 
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
-// Numbers listed in FUNNEL_PAUSED_NUMBERS are left out - e.g. a number Twilio
-// Verify can't deliver codes to for now (seen: codes sent to it via RCS, which a
-// Twilio number can't receive - error 63036)
-const PAUSED_NUMBERS = (process.env.FUNNEL_PAUSED_NUMBERS ?? "").split(",").map((n) => n.trim()).filter(Boolean);
-const TWILIO_PHONE_NUMBERS = (process.env.TWILIO_PHONE_NUMBERS ?? "")
-  .split(",")
-  .map((n) => n.trim())
-  .filter((n) => n && !PAUSED_NUMBERS.includes(n));
+// The test phone numbers come from the shared pool (see otpPool.ts)
 
-// Round-robins across TWILIO_PHONE_NUMBERS so OTP traffic spreads across
-// numbers instead of hammering one (helps avoid Twilio's anti-fraud
-// Error-30038 flagging). A plain module-level counter is safe here without
-// locking - Node is single-threaded, so a synchronous read-then-increment
-// can never interleave with another call, even under concurrent runs.
-let nextTwilioNumberIndex = 0;
-function selectTwilioNumber(): string | undefined {
-  if (TWILIO_PHONE_NUMBERS.length === 0) return undefined;
-  const number = TWILIO_PHONE_NUMBERS[nextTwilioNumberIndex % TWILIO_PHONE_NUMBERS.length];
-  nextTwilioNumberIndex++;
-  return number;
-}
 // Email every test fills in, so the real leads it creates are easy to spot and
 // remove in a client's CRM. Name is "wbt support"; the phone is the run's Twilio
-// number (TWILIO_PHONE_NUMBERS), so OTP codes arrive where the walker can read them.
+// number (see otpPool.ts), so OTP codes arrive where the walker can read them.
 const TEST_EMAIL = "qa@webuildtrades.com";
 // Headless by default (required for a server/CI host with no display), but
 // lets you watch the browser fill the form live during local development by
 // setting WBT_HEADLESS=false in .env.local.
 const HEADLESS = process.env.WBT_HEADLESS !== "false";
+// Safe mode: unless this is exactly "true", a walk stops before the contact details
+// are sent, so no lead reaches a client's CRM and no SMS code is requested.
+export const liveSubmitAllowed = () => process.env.WBT_ALLOW_LIVE_SUBMIT === "true";
+// A Playwright trace is saved for every run; set WBT_TRACE=false to save disk space
+const TRACE = process.env.WBT_TRACE !== "false";
 
 export interface PlannedAction {
   type: "check" | "fill" | "click" | "select" | "upload";
@@ -194,6 +215,8 @@ export interface StepLog {
   screenshot: string;
   tracking: TrackingCheck;
   uiIssues: string[];
+  // The £ values and headings this step showed (see pricing.ts)
+  prices?: StepPrices;
 }
 
 export interface WalkResult {
@@ -219,23 +242,48 @@ export interface WalkResult {
   // Per number the site was asked to text: did a code arrive? Lets the server stop
   // using a number for a website whose SMS service has stopped sending to it.
   otpOutcomes?: Record<string, "received" | "missing">;
+  // Device, reason, retries, blockers, trace... (see diagnostics.ts)
+  diagnostics: RunDiagnostics;
+  // QA Test Report: PASS/FAIL per step, issues, email checks, tracking, verdict (see qa/report.ts)
+  qa?: QaReport;
+  // Pricing and conditions: sanity checks and the funnel's rules (see pricing.ts)
+  pricing?: PricingResult;
+  // The answers given, with the step each was given on
+  answerSteps?: { step: number; label: string }[];
+  // Every answer picked, in order, including those that stopped the quote (a "sorry,
+  // we can't help" message) and were then replaced - for the pricing rules' disqualify cases
+  allAnswers?: string[];
+  // The answers that stopped the quote
+  deadEndAnswers?: string[];
+  // The active quote form checks run during the walk (validation, Back), see formCases.ts
+  formProbes?: FormCase[];
+  // Every quote form test case, PASS / FAIL / NOT CHECKED (built after the walk)
+  formCases?: FormCase[];
+  // Product prices the funnel's API sent during the walk (see pricing.ts extractApiPrices)
+  apiPrices?: ApiPriceItem[];
 }
 
-// Which answer to pick on a multiple-choice question, chosen at random for every
-// step - so each test goes down a different path through the form instead of
-// always picking the first answer. Answers that would end the quote are skipped.
-function randomAnswerNote(): string {
-  const position = 1 + Math.floor(Math.random() * 4);
+// Which answer to pick on a multiple-choice question. The seed is random per test, so
+// each test goes down a different path through the form, but both devices of one test
+// share it and so pick the same answers. Answers that would end the quote are skipped.
+function answerNoteFor(seed: number, step: number, followPath: string[]): string {
+  // A small integer hash: the same seed and step always give the same position
+  const mixed = Math.imul((seed ^ Math.imul(step, 0x9e3779b1)) >>> 0, 0x85ebca6b) >>> 0;
+  const position = 1 + ((mixed >>> 16) % 4);
+  const follow = followPath.length
+    ? `SAME ANSWERS AS THE OTHER DEVICE: this funnel was just tested on another device with these answers, in this order: ${followPath.map((a) => `"${a}"`).join(", ")}. When a question on this page offers one of them, pick exactly that answer - this comes before the rule below, which is only for questions where none of them is offered.\n\n`
+    : "";
   const nth = ["1st", "2nd", "3rd", "4th"][position - 1];
-  return `ANSWER CHOICE for this step: on each multiple-choice question (option cards, radio buttons, single-select dropdowns), pick the ${nth} option counting from the first one shown - if there are fewer options, pick the last one. Skip an option only when THIS page shows it opens a pop-up instead of the next question - it has class "modal-trigger" / "js-modal-trigger", or a data-target / data-modal-open / data-toggle="modal" / data-bs-toggle="modal" attribute, or an href="#…" to a pop-up - while other options on the same question go on (e.g. an onclick that shows the next section); then take the next option that goes on. Never skip an option just because of its name ("LPG", "Other", "Not sure", "Tenant"...) - on many sites those go on to the next question like any other. For "choose all that apply", select just that one option, then click the forward button. This doesn't apply to text boxes, postcodes, addresses, dates or the contact details.`;
+  return `${follow}ANSWER CHOICE for this step: on each multiple-choice question (option cards, radio buttons, single-select dropdowns), pick the ${nth} option counting from the first one shown - if there are fewer options, pick the last one. Skip an option only when THIS page shows it opens a pop-up instead of the next question - it has class "modal-trigger" / "js-modal-trigger", or a data-target / data-modal-open / data-toggle="modal" / data-bs-toggle="modal" attribute, or an href="#…" to a pop-up - while other options on the same question go on (e.g. an onclick that shows the next section); then take the next option that goes on. Never skip an option just because of its name ("LPG", "Other", "Not sure", "Tenant"...) - on many sites those go on to the next question like any other. For "choose all that apply", select just that one option, then click the forward button. This doesn't apply to text boxes, postcodes, addresses, dates or the contact details.`;
 }
 
 async function askModelForNextActions(
   framesHtml: string,
   failedAttempts: PlannedAction[][],
   phoneNumber: string | undefined,
-  correction?: string,
-  entryHint?: string
+  correction: string | undefined,
+  entryHint: string | undefined,
+  answerNote: string
 ): Promise<AiPlan> {
   // Checked here (at call time) rather than at module load - Next.js
   // imports this module while collecting build-time page data, before any
@@ -268,8 +316,8 @@ Rules:
 - When picking an address from a list (a dropdown, or clickable address rows/cards), choose one whose text contains NO apostrophe or other special punctuation - e.g. prefer "10 Downing Street, London" over "King's Road, ..." or "St. John's Wood". Several sites' quote forms crash when the saved address contains an apostrophe; that bug is reported separately, and the funnel test itself should get through. Only if every address has one, pick any.
 - Only include a final "click" on a button that moves FORWARD (e.g. "Next", "Continue", "Get My Quote", "Submit") - never click "Back"/"Previous". Many single-choice steps have no forward button at all because selecting the option auto-advances; if the only other button visible is "Back", do NOT click it - just select the option and stop there.
 - Answer each question ONCE: pick the option named by the "ANSWER CHOICE" note in the message (it varies, so different answers get tested on different runs) and move on. Many funnels ask several similar questions in a row on the same page (e.g. "Ground floor rooms?" then "External doors?", or one Yes/No question after another) - if the question text on screen is different from the one you just answered, your previous answer WORKED and this is a new question, even if it has the same options. Never go back to try a different option on a question that already moved on, and never treat a new question as a failed attempt.
-- For a UK postcode field, use "SW1A 1AA" as the primary value. Always use a COMPLETE, correctly formatted postcode with both parts (outward + inward) - never a partial/outward-only postcode like "AB12".
-- If, after searching with "SW1A 1AA", there is neither a populated address dropdown NOR any new forward button anywhere on the page (see the rule above), retry ONCE with "EC1A 1BB" instead - that is the only fallback, do not invent or try any other postcode. If EC1A 1BB also produces neither a populated dropdown nor a forward button (i.e. this is your third+ attempt on this exact step), this is BLOCKED - do not keep retrying either postcode a third time.
+- For a UK postcode field, use "${TEST_POSTCODE}" as the primary value. Always use a COMPLETE, correctly formatted postcode with both parts (outward + inward) - never a partial/outward-only postcode like "AB12".
+- If, after searching with "${TEST_POSTCODE}", there is neither a populated address dropdown NOR any new forward button anywhere on the page (see the rule above), retry ONCE with "${FALLBACK_POSTCODE}" instead - that is the only fallback, do not invent or try any other postcode. If ${FALLBACK_POSTCODE} also produces neither a populated dropdown nor a forward button (i.e. this is your third+ attempt on this exact step), this is BLOCKED - do not keep retrying either postcode a third time.
 - This can result in a REAL lead being created in a real business's CRM/notifications, so ALWAYS use this exact identifiable test identity for any personal-info fields, never a generic placeholder like "John Doe": first name "wbt", last name "support", full name "wbt support", email "${TEST_EMAIL}", phone "${phoneNumber ?? "+447366249700"}". Use these exact values for every field of that kind, every time - NEVER invent different or randomized values for these fields, even on a retry after a submit didn't appear to progress. A stuck submit with the correct test identity is a genuine site issue to report as BLOCKED, not a sign the identity itself needs to change. You may retry with the EXACT SAME identity values at most once (in case it was a transient issue), but if it still doesn't progress, mark it BLOCKED rather than trying different personal-info values.
 - For a calendar/date-picker widget: many highlight TODAY's date by default (e.g. a colored circle or bold text) even when nothing has been actively selected yet - that default styling is NOT the same as a selection. Critically, many booking calendars don't actually allow booking FOR today at all (a minimum lead-time rule) even though today's cell still looks styled/clickable like any other day - clicking it can silently do nothing. ALWAYS click a day a few days out (e.g. the 2nd or 3rd enabled, non-greyed-out day AFTER today in the grid) rather than today's own date, and always issue that click explicitly before clicking any Confirm/Next button even if a date already looks highlighted. If the form still won't progress after picking a clearly-future date, try a different future date once before concluding it's genuinely BLOCKED. For a time-preference choice presented as separate boxes (e.g. "Morning" / "Afternoon"), treat it as a single-choice pick: choose exactly ONE, never check more than one.
 - Never pick actions that navigate away from this form (e.g. header nav links, external links, social icons).
@@ -340,7 +388,7 @@ Rules:
             role: "user",
             content: `Current step frames:\n\n${framesHtml}${historyNote}${
               correction ? `\n\nCORRECTION NEEDED: ${correction}` : ""
-            }${retryNote ? `\n\n${retryNote}` : ""}\n\n${randomAnswerNote()}`,
+            }${retryNote ? `\n\n${retryNote}` : ""}\n\n${answerNote}`,
           },
         ],
       }),
@@ -585,6 +633,64 @@ function isSendCodeCall(call: string, mustSucceed = false): boolean {
   }
 }
 
+// Whether a request asks the site to text a code. Counted when it is sent, so refused
+// and failed ones count too - Twilio counts them as well. Once the code has arrived, a
+// "verify" call is checking it, not asking for another.
+function isCodeSendRequest(method: string, url: string, codeReceived: boolean): boolean {
+  if (method !== "POST" || !isSendCodeCall(`200 POST ${url} -> `)) return false;
+  const path = new URL(url).pathname.toLowerCase();
+  if (/send|resend|request/.test(path)) return true;
+  return !(codeReceived && /verif|check|validate|confirm|otp/.test(path));
+}
+
+const digitsOf = (text: string) => text.replace(/\D/g, "");
+const phoneTailOf = (number: string | undefined) => digitsOf(number ?? "").slice(-9);
+
+// The plan types the test phone number somewhere
+function typesPhone(actions: PlannedAction[], number: string | undefined): boolean {
+  const tail = phoneTailOf(number);
+  return tail.length === 9 && actions.some((a) => a.type === "fill" && digitsOf(a.value ?? "").endsWith(tail));
+}
+
+// The plan types the test contact details: what turns a quote into a lead
+function typesContactDetails(actions: PlannedAction[], number: string | undefined): boolean {
+  return (
+    typesPhone(actions, number) ||
+    actions.some(
+      (a) =>
+        a.type === "fill" &&
+        ((a.value ?? "").toLowerCase().includes(TEST_EMAIL) ||
+          (/phone|mobile|tel/i.test(a.selector) && digitsOf(a.value ?? "").length >= 10))
+    )
+  );
+}
+
+// The same plan with another test number, keeping how it was written (+44... or 07...)
+function withNumber(actions: PlannedAction[], from: string, to: string): PlannedAction[] {
+  const tail = phoneTailOf(from);
+  return actions.map((a) => {
+    const value = a.value ?? "";
+    const digits = digitsOf(value);
+    if (a.type !== "fill" || !digits.endsWith(tail)) return a;
+    if (digits === digitsOf(from)) return { ...a, value: `${value.trim().startsWith("+") ? "+" : ""}${digitsOf(to)}` };
+    const national = digits.replace(/^0/, "").length;
+    return { ...a, value: `${digits.startsWith("0") ? "0" : ""}${digitsOf(to).slice(-national)}` };
+  });
+}
+
+// A request that carries the test contact details (stopped in safe mode)
+function carriesContactDetails(url: string, body: string | null, number: string | undefined): boolean {
+  let text = `${url} ${body ?? ""}`;
+  try {
+    text += ` ${decodeURIComponent(text.replace(/\+/g, " "))}`;
+  } catch {
+    // not URL-encoded - the text as it is will do
+  }
+  if (text.toLowerCase().includes(TEST_EMAIL)) return true;
+  const tail = phoneTailOf(number);
+  return tail.length === 9 && text.replace(/%20|%2B|[\s()+.-]/gi, "").includes(tail);
+}
+
 // The model sometimes both "check"s and "click"s the same answer (seen on WME:
 // check ".option-card:has-text('Rear extension')" then click it). On a
 // "choose all that apply" question each answer is a toggle, so the second action
@@ -638,7 +744,7 @@ async function findEmptyPhoneField(page: Page): Promise<{ selector: string; fram
 // Square, SumUp, Klarna, Clearpay, and a site's own "create payment" endpoints.
 const PAYMENT_HOST =
   /(^|\.)(buy\.stripe\.com|checkout\.stripe\.com|billing\.stripe\.com|api\.stripe\.com|paypal\.com|paypal\.me|gocardless\.com|square\.link|squareup\.com|checkout\.square\.site|sumup\.com|klarna\.com|clearpay\.co\.uk|afterpay\.com)$/i;
-const PAYMENT_PATH = /\/(create-?stripe|stripe-?checkout|create-?payment|payment-?intents?|process-?payment|charge|pay-?now)\b/i;
+const PAYMENT_PATH = /\/(create-?stripe|stripe-?checkout|create-?payment|payment-?intents?|process-?payment|charge|pay-?now|payment\/create)\b/i;
 function isPaymentRequestUrl(url: URL): boolean {
   return PAYMENT_HOST.test(url.hostname) || PAYMENT_PATH.test(url.pathname);
 }
@@ -1044,20 +1150,83 @@ Reply with ONLY JSON: {"keep": [numbers of the suggestions that are definite mis
  * error. Caps the wait and never throws: a missing screenshot for one step
  * is a minor loss, not a reason to abort everything after it.
  */
+// Phone boxes: covered in every screenshot, so a test phone number never shows
+const PHONE_INPUTS = 'input[type="tel"], input[name*="phone" i], input[id*="phone" i], input[name*="mobile" i], input[id*="mobile" i], input[autocomplete="tel"]';
+// Email boxes: covered in QA submit runs (the secret test email)
+const EMAIL_INPUTS = 'input[type="email"], input[name*="mail" i], input[id*="mail" i], input[placeholder*="mail" i], input[autocomplete="email"]';
+
+/**
+ * Hides private details in screenshots (saved ones and the ones the AI looks at):
+ *  - phone boxes are covered, and page text showing a test phone number ("We sent a
+ *    code to 07...") shows only its last 4 digits
+ *  - QA submit runs: email boxes are covered and the secret is replaced by •••
+ * Returns the screenshot options to add.
+ */
+async function qaScreenshotMask(page: Page): Promise<{ mask?: ReturnType<Page["locator"]>[]; maskColor?: string }> {
+  const identity = currentIdentity();
+  const cores = poolCores();
+  // A plain string on purpose (see HIDE_WEBDRIVER_SCRIPT)
+  const hideText = `(function (secret, cores) {
+    var re = /\\+?\\(?\\d[\\d\\s\\-()]{7,18}\\d/g;
+    var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    var n;
+    while ((n = walker.nextNode())) {
+      var v = n.nodeValue;
+      if (!v) continue;
+      var out = v;
+      if (secret && out.indexOf(secret) !== -1) out = out.split(secret).join("•••");
+      if (cores.length && /\\d{4}/.test(out)) {
+        out = out.replace(re, function (m) {
+          var d = m.replace(/\\D/g, "");
+          return cores.indexOf(d.slice(-9)) !== -1 ? "•••" + d.slice(-4) : m;
+        });
+      }
+      if (out !== v) n.nodeValue = out;
+    }
+  })(${JSON.stringify(identity?.secret ?? "")}, ${JSON.stringify(cores)})`;
+  const selector = identity ? `${PHONE_INPUTS}, ${EMAIL_INPUTS}` : PHONE_INPUTS;
+  const mask: ReturnType<Page["locator"]>[] = [];
+  for (const frame of page.frames()) {
+    await frame.evaluate(hideText).catch(() => {});
+    mask.push(frame.locator(selector));
+  }
+  // A light grey box rather than Playwright's default bright pink
+  return { mask, maskColor: "#d4d4d8" };
+}
+
 async function safeScreenshot(page: Page, screenshotPath: string, log: (msg: string) => void): Promise<boolean> {
   try {
-    await page.screenshot({ path: screenshotPath, timeout: 8000 });
+    await page.screenshot({ path: screenshotPath, timeout: 8000, ...(await qaScreenshotMask(page)) });
     return true;
   } catch (err) {
+    // QA submit runs: Chrome's direct capture can't mask the test email - no picture instead
+    if (currentIdentity()) {
+      log(`screenshot failed (continuing without it): ${err}`);
+      return false;
+    }
     // page.screenshot() waits for web fonts and can time out on font-heavy pages
     // (seen on results pages: several buttons ended up with "No screenshot").
     // Chrome's own capture doesn't wait for anything - use it as a fallback.
     try {
+      // Chrome's direct capture can't cover boxes: hide what is typed in phone boxes instead
+      // (page text was already cleaned by qaScreenshotMask above)
+      const hideStyle = `${PHONE_INPUTS} { color: transparent !important; -webkit-text-fill-color: transparent !important; }`;
+      for (const frame of page.frames()) {
+        await frame
+          .evaluate(`(function (css) { var s = document.createElement("style"); s.id = "__wbt_hide"; s.textContent = css; (document.head || document.documentElement).appendChild(s); })(${JSON.stringify(hideStyle)})`)
+          .catch(() => {});
+      }
+      const unhide = async () => {
+        for (const frame of page.frames()) {
+          await frame.evaluate(`(function () { var s = document.getElementById("__wbt_hide"); if (s) s.remove(); })()`).catch(() => {});
+        }
+      };
       const cdp = await page.context().newCDPSession(page);
       const shot = (await Promise.race([
         cdp.send("Page.captureScreenshot", { format: "png" }),
         new Promise((_, reject) => setTimeout(() => reject(new Error("capture timed out")), 8000)),
       ])) as { data: string };
+      await unhide();
       writeFileSync(screenshotPath, Buffer.from(shot.data, "base64"));
       await cdp.detach().catch(() => {});
       log(`screenshot needed Chrome's direct capture (the normal one timed out)`);
@@ -1082,9 +1251,14 @@ async function screenshotAndAnalyze(
   log: (msg: string) => void,
   stepLabel: string,
   pendingUiChecks: Promise<void>[]
-): Promise<{ tracking: TrackingCheck; uiIssues: string[] }> {
+): Promise<{ tracking: TrackingCheck; uiIssues: string[]; prices: StepPrices | undefined }> {
   const ok = await safeScreenshot(page, screenshotPath, log);
   const tracking = await checkTracking(page);
+  // The prices shown on this step, read in code (the AI never judges prices)
+  const prices = await page
+    .evaluate(PRICE_SCRIPT)
+    .then((raw) => toStepPrices(raw as Parameters<typeof toStepPrices>[0]))
+    .catch(() => undefined);
   // The vision UI check only feeds the report - nothing in the walk depends
   // on its result - so it runs in the background off the saved screenshot
   // instead of blocking the next step on a full vision API round trip.
@@ -1100,7 +1274,7 @@ async function screenshotAndAnalyze(
       })
     );
   }
-  return { tracking, uiIssues };
+  return { tracking, uiIssues, prices };
 }
 
 const OTP_POLL_INTERVAL_MS = 4000;
@@ -1155,7 +1329,7 @@ async function fetchOtpFromTwilio(
   log: (msg: string) => void
 ): Promise<{ code: string | null; blocked: boolean }> {
   if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN || !phoneNumber) {
-    log("OTP needed but Twilio isn't configured (TWILIO_ACCOUNT_SID/AUTH_TOKEN/PHONE_NUMBERS)");
+    log("OTP needed but Twilio isn't configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN, and a test phone number)");
     return { code: null, blocked: false };
   }
 
@@ -1194,7 +1368,7 @@ async function fetchOtpFromTwilio(
         for (const m of fresh) {
           const match = m.body?.match(/\b\d{4,8}\b/);
           if (match) {
-            log(`OTP code received: ${match[0]}`);
+            log(`OTP code received (${match[0].length} digits)`);
             return { code: match[0], blocked: false };
           }
         }
@@ -1305,10 +1479,9 @@ async function clickFirstVisibleMatch(frame: Frame, selector: string): Promise<v
       // it's mid entrance-animation ("element is not stable") - a short
       // settle wait, then a forced click as a last resort since we've
       // already confirmed it's genuinely visible ourselves.
-      await frame.page().waitForTimeout(500).catch(() => {});
-      await candidate
-        .click({ timeout: ACTION_TIMEOUT_MS })
-        .catch(() => candidate.click({ timeout: ACTION_TIMEOUT_MS, force: true }));
+      await settled(frame.page(), 500);
+      await press(candidate, { timeout: ACTION_TIMEOUT_MS })
+        .catch(() => press(candidate, { timeout: ACTION_TIMEOUT_MS, force: true }));
       return;
     }
   }
@@ -1330,7 +1503,7 @@ async function checkPrimaryCta(
   try {
     const frame = resolveFrame(page, cta.frame);
     await clickFirstVisibleMatch(frame, cta.selector);
-    await page.waitForTimeout(1500);
+    await settled(page, 1500);
     await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
 
     const after = await page.evaluate(() => ({
@@ -1472,7 +1645,7 @@ const MARK_QUOTE_BUTTONS_SCRIPT = `
 
 async function openLandingPage(page: Page, url: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForTimeout(800);
+  await settled(page, 800);
   await page.waitForLoadState("networkidle", { timeout: 2000 }).catch(() => {});
 }
 
@@ -1571,9 +1744,8 @@ async function checkAllQuoteButtons(
       await target.evaluate((el) => el.scrollIntoView({ block: "center" }), undefined, { timeout: 3000 }).catch(() => {});
       // A button that animates non-stop (seen: "See if your home is battery storage
       // ready") is never "stable", so the normal click gives up - force-click it
-      await target
-        .click({ timeout: 3000 })
-        .catch(() => target.click({ force: true, timeout: 3000 }))
+      await press(target, { timeout: 3000 })
+        .catch(() => press(target, { force: true, timeout: 3000 }))
         .catch(() => target.evaluate((el) => (el as HTMLElement).click(), undefined, { timeout: 3000 }));
       result.clicked = true;
       // A link can take a few seconds to start loading the next page
@@ -1728,7 +1900,7 @@ export async function checkPageUi(
     // Same as a funnel walk: one retry for a slow site, and a plain-words error
     // for an expired SSL certificate or an unreachable site
     await openStartPage(page, url, log);
-    await page.waitForTimeout(1500);
+    await settled(page, 1500);
     await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
 
     const screenshotPath = `${screenshotDir}/${viewport}.png`;
@@ -1887,7 +2059,7 @@ async function waitForEmptyDropdownsToPopulate(page: Page, maxMs: number): Promi
       }
     }
     if (!anyEmpty) return;
-    await page.waitForTimeout(400);
+    await settled(page, 400);
   }
 }
 
@@ -1921,7 +2093,7 @@ async function waitAndPickAddress(page: Page, log: (msg: string) => void, maxMs 
   const deadline = Date.now() + maxMs;
   while (Date.now() < deadline) {
     if ((await autoSelectPopulatedDropdowns(page, log)) > 0) return;
-    await page.waitForTimeout(500);
+    await settled(page, 500);
   }
 }
 
@@ -2096,6 +2268,12 @@ function isStripeFrame(frame: Frame): boolean {
 async function fillStripeCardIfPresent(page: Page, log: (msg: string) => void): Promise<boolean> {
   const stripeFrames = page.frames().filter(isStripeFrame);
   if (stripeFrames.length === 0) return false;
+  // Only Stripe's published test card, and only on a Stripe TEST key (pk_test_ in the card
+  // form's address). On a live key - or a key that can't be seen - no card details are typed.
+  if (!stripeFrames.some((f) => /pk_test_/.test(f.url()))) {
+    log("Stripe card form is on a LIVE key (or its key can't be seen): no card details typed");
+    return false;
+  }
   const filled: string[] = [];
   for (const field of STRIPE_TEST_CARD_FIELDS) {
     for (const frame of stripeFrames) {
@@ -2104,7 +2282,7 @@ async function fillStripeCardIfPresent(page: Page, log: (msg: string) => void): 
       if ((await input.inputValue().catch(() => "")).trim()) break; // already filled on an earlier round
       // Typed key by key rather than fill(): Stripe's inputs format and
       // validate on real keystrokes and ignore a value set all at once.
-      await input.click({ timeout: 2000 }).catch(() => {});
+      await press(input, { timeout: 2000 }).catch(() => {});
       await input.pressSequentially(field.value, { delay: 30 }).catch(() => {});
       filled.push(field.label);
       break;
@@ -2161,12 +2339,12 @@ async function clickTopmostSubmitButton(page: Page): Promise<string | null> {
 
 async function closeOpenModals(page: Page): Promise<void> {
   await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(300);
+  await settled(page, 300);
   for (let i = 0; i < 3; i++) {
     const closer = page.locator(MODAL_CLOSE_SELECTOR).first();
     if ((await closer.count().catch(() => 0)) === 0) return;
-    await closer.click({ timeout: 1500, force: true }).catch(() => {});
-    await page.waitForTimeout(300);
+    await press(closer, { timeout: 1500, force: true }).catch(() => {});
+    await settled(page, 300);
   }
 }
 
@@ -2207,7 +2385,7 @@ async function clickFallback(page: Page, frame: Frame, selector: string, notes: 
     const candidate = all.nth(i);
     if (!(await candidate.isVisible().catch(() => false))) continue;
     try {
-      await candidate.click({ timeout: 2500 });
+      await press(candidate, { timeout: 2500 });
       notes.push(`click on "${selector}" timed out on its first match - clicked visible match ${i + 1} of ${count} instead`);
       return true;
     } catch {
@@ -2436,7 +2614,7 @@ export async function enterFunnel(
   const siteHost = sameSiteHost(new URL(page.url()).host);
   const settle = async () => {
     await page.waitForLoadState("domcontentloaded", { timeout: 15000 }).catch(() => {});
-    await page.waitForTimeout(800);
+    await settled(page, 800);
   };
 
   // A visible link on the current page straight to the quote page
@@ -2454,7 +2632,7 @@ export async function enterFunnel(
       anyLink = true;
       if (!(await link.isVisible().catch(() => false))) continue;
       try {
-        await link.click({ timeout: 5000 });
+        await press(link, { timeout: 5000 });
       } catch {
         // a click can time out while the page it started still opens - checked below
       }
@@ -2483,7 +2661,7 @@ export async function enterFunnel(
       }
       // Click the link like a visitor; a link hidden in a closed mobile menu is opened by its address
       const link = page.locator("a[href]").nth(landing.index);
-      const clicked = landing.visible && (await link.click({ timeout: 5000 }).then(() => true).catch(() => false));
+      const clicked = landing.visible && (await press(link, { timeout: 5000 }).then(() => true).catch(() => false));
       if (!clicked) await page.goto(landing.href, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
       await settle();
       await closeOpenModals(page).catch(() => {});
@@ -2512,7 +2690,7 @@ export async function enterFunnel(
         const href = (await button.getAttribute("href", LOOKUP).catch(() => null)) ?? "";
         if (/^(tel|mailto|sms):/i.test(href)) continue;
         const text = ((await button.textContent(LOOKUP).catch(() => "")) ?? "").trim().replace(/\s+/g, " ").slice(0, 50);
-        await button.click({ timeout: 5000 }).catch(() => {});
+        await press(button, { timeout: 5000 }).catch(() => {});
         await settle();
         if (normalize(page.url()) === want) {
           log(`entered the funnel like a visitor: homepage → ${landingPath} → "${text}" → ${new URL(page.url()).pathname}`);
@@ -2565,7 +2743,7 @@ export async function enterFunnel(
   // The funnel page itself must exist. Seen in practice: the homepage's "Get a
   // quote" buttons all led to /ac-quote/, which showed "Oops! That page can't be
   // found" - the AI then hunted for the link on the 404 page and failed confusingly.
-  await page.waitForTimeout(800);
+  await settled(page, 800);
   const status = response?.status() ?? 200;
   const notFoundText = await page
     .evaluate(() => {
@@ -2654,9 +2832,9 @@ export async function checkSurveyOptions(
       const o = option.nth(k);
       if (!(await o.isVisible().catch(() => false))) continue;
       await o.scrollIntoViewIfNeeded().catch(() => {});
-      clicked = await o.click({ timeout: 5000 }).then(() => true).catch(() => o.click({ timeout: 5000, force: true }).then(() => true).catch(() => false));
+      clicked = await press(o, { timeout: 5000 }).then(() => true).catch(() => press(o, { timeout: 5000, force: true }).then(() => true).catch(() => false));
     }
-    await page.waitForTimeout(1500);
+    await settled(page, 1500);
     await page.waitForLoadState("domcontentloaded", { timeout: 10000 }).catch(() => {});
     const landed = page.url();
     const textAfter = await page.evaluate(() => document.body.innerText).catch(() => "");
@@ -2713,7 +2891,7 @@ export async function openCallbackFromHelpMenu(
   shotPrefix: string,
   log: (msg: string) => void
 ): Promise<FinalActionResult | null> {
-  await page.waitForTimeout(600);
+  await settled(page, 600);
   // Find the visible "Request callback" text, then the nearest clickable box around
   // it (seen: <div class="header-callback js-modal-trigger" onclick="openmodelpopup(this)">
   // holding "We'll call you / Request callback") - clicking the whole Help menu
@@ -2726,8 +2904,8 @@ export async function openCallbackFromHelpMenu(
   const target = page.locator('[data-wbt-callback="1"]').first();
   const label = marked;
   const textBefore = await page.evaluate(() => document.body.innerText).catch(() => "");
-  const clicked = await target.click({ timeout: 5000 }).then(() => true).catch(() => target.click({ timeout: 5000, force: true }).then(() => true).catch(() => false));
-  await page.waitForTimeout(1500);
+  const clicked = await press(target, { timeout: 5000 }).then(() => true).catch(() => press(target, { timeout: 5000, force: true }).then(() => true).catch(() => false));
+  await settled(page, 1500);
   const textAfter = await page.evaluate(() => document.body.innerText).catch(() => "");
   const opened = clicked && textAfter !== textBefore;
   const shot = `${screenshotDir}/${shotPrefix}_callback.png`;
@@ -2795,7 +2973,7 @@ async function pressSendCodeButton(
     ).catch(() => null);
     if (!mark) continue;
     const button = frames[i].locator('[data-wbt-send-code="1"]').first();
-    await button.click({ timeout: 3000 }).catch(() => button.evaluate((el) => (el as HTMLElement).click()));
+    await press(button, { timeout: 3000 }).catch(() => button.evaluate((el) => (el as HTMLElement).click()));
     return `${emptyPhone ? `filled the phone number and ` : lockedFilled ? `${LOCKED_PHONE_NOTE} - filled it in and ` : ""}pressed "${mark}" so the site sends the SMS code`;
   }
   return null;
@@ -2896,7 +3074,7 @@ async function fillVisibleUploads(page: Page): Promise<number> {
         .then(() => true)
         .catch(() => false);
       if (ok) filled++;
-      await page.waitForTimeout(300);
+      await settled(page, 300);
     }
     await frame
       .evaluate(() => document.querySelectorAll("[data-wbt-auto-upload]").forEach((el) => el.removeAttribute("data-wbt-auto-upload")))
@@ -2934,7 +3112,7 @@ async function uploadTestPhoto(page: Page, frame: Frame, selector: string): Prom
   }
 
   const chooser = page.waitForEvent("filechooser", { timeout: 4000 }).catch(() => null);
-  await target.click({ timeout: 3000 }).catch(() => target.evaluate((el) => (el as HTMLElement).click()));
+  await press(target, { timeout: 3000 }).catch(() => target.evaluate((el) => (el as HTMLElement).click()));
   if (!(await chooser)) throw new Error(`no file input or file picker found for upload box "${selector}"`);
 }
 
@@ -3209,7 +3387,7 @@ async function testSolarJourney(
   const scriptErrors: string[] = [];
   page.on("pageerror", (e) => scriptErrors.push(String(e)));
   const settle = async (ms = 1200) => {
-    await page.waitForTimeout(ms);
+    await settled(page, ms);
     await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => {});
   };
   const firstVisible = async (selector: string) => {
@@ -3232,7 +3410,7 @@ async function testSolarJourney(
     await el.scrollIntoViewIfNeeded().catch(() => {});
     await Promise.all([
       page.waitForNavigation({ timeout: 20000 }).catch(() => null),
-      el.click({ timeout: ACTION_TIMEOUT_MS }),
+      press(el, { timeout: ACTION_TIMEOUT_MS }),
     ]);
     await settle();
   };
@@ -3250,7 +3428,7 @@ async function testSolarJourney(
     }
     if (error && siteAlerts.length > alertsBefore) error += ` | Site message: "${siteAlerts[siteAlerts.length - 1]}"`;
     const screenshot = `${screenshotDir}/solar_check_${++shotNumber}.png`;
-    const saved = await page.screenshot({ path: screenshot }).then(() => screenshot, () => null);
+    const saved = await page.screenshot({ path: screenshot, ...(await qaScreenshotMask(page)) }).then(() => screenshot, () => null);
     log(`solar check: ${label} - ${error ? `NOT WORKING: ${error}` : "working"}`);
     results.push({ label, selector, screenshot: saved, resultingUrl: page.url(), error, warning: null });
     return !error;
@@ -3268,11 +3446,11 @@ async function testSolarJourney(
     await check("Read More", ".read-more", async () => {
       const link = (await firstVisible(".read-more"))!;
       await link.scrollIntoViewIfNeeded().catch(() => {});
-      await link.click({ timeout: ACTION_TIMEOUT_MS });
-      await page.waitForTimeout(500);
+      await press(link, { timeout: ACTION_TIMEOUT_MS });
+      await settled(page, 500);
       const after = (await link.innerText().catch(() => "")).trim();
       if (!/less/i.test(after)) return `Clicked "Read More", but the full description didn't open (the link still says "${after}")`;
-      await link.click({ timeout: ACTION_TIMEOUT_MS }).catch(() => {});
+      await press(link, { timeout: ACTION_TIMEOUT_MS }).catch(() => {});
       return null;
     });
   }
@@ -3314,8 +3492,8 @@ async function testSolarJourney(
   if (saveQuote && /save (this |my |your )?quote/i.test(await saveQuote.innerText().catch(() => ""))) {
     await check("Save quote", "Save quote", async () => {
       await saveQuote.scrollIntoViewIfNeeded().catch(() => {});
-      await saveQuote.click({ timeout: ACTION_TIMEOUT_MS });
-      await page.waitForTimeout(800);
+      await press(saveQuote, { timeout: ACTION_TIMEOUT_MS });
+      await settled(page, 800);
       const opened = await isShown('.modal.is-active, [id*="save-quote" i].is-active');
       await closeOpenModals(page);
       return opened ? null : 'Clicked "Save quote", but its pop-up didn\'t open';
@@ -3369,13 +3547,13 @@ async function testSolarJourney(
     await check(`Add: ${title}`, `button[data-title="${title}"]`, async () => {
       const before = await totalText();
       await button.scrollIntoViewIfNeeded().catch(() => {});
-      await button.click({ timeout: ACTION_TIMEOUT_MS });
-      await page.waitForTimeout(600);
+      await press(button, { timeout: ACTION_TIMEOUT_MS });
+      await settled(page, 600);
       const label = (await button.innerText().catch(() => "")).trim();
       const after = await totalText();
       // Take it off again, so the next add-on is checked on its own
-      if (/added/i.test(label)) await button.click({ timeout: ACTION_TIMEOUT_MS }).catch(() => {});
-      await page.waitForTimeout(400);
+      if (/added/i.test(label)) await press(button, { timeout: ACTION_TIMEOUT_MS }).catch(() => {});
+      await settled(page, 400);
       if (!/added/i.test(label)) return `Clicked "Add", but the button didn't change to "Added" (it says "${label}")`;
       if (before && after === before) return `It shows "Added", but the total price didn't change (still ${before})`;
       return null;
@@ -3396,20 +3574,20 @@ async function testSolarJourney(
   // ---- Roof details page ----
   const mapShown = await check("Roof: find the address, then Go", "#clientAddressInput", async () => {
     const input = page.locator("#clientAddressInput").first();
-    await input.click({ timeout: ACTION_TIMEOUT_MS });
+    await press(input, { timeout: ACTION_TIMEOUT_MS });
     await input.pressSequentially(SOLAR_ROOF_TEST_ADDRESS, { delay: 60 });
     // The map only loads for an address picked from Google's suggestions
     if (!(await waitShown(".pac-item", 8000))) return `Typed "${SOLAR_ROOF_TEST_ADDRESS}", but the address search showed no suggestions (Google address lookup not working?)`;
-    await page.locator(".pac-item").first().click({ timeout: ACTION_TIMEOUT_MS });
-    await page.waitForTimeout(800);
-    await page.locator('[onclick*="load_google_map"]').first().click({ timeout: ACTION_TIMEOUT_MS });
+    await press(page.locator(".pac-item").first(), { timeout: ACTION_TIMEOUT_MS });
+    await settled(page, 800);
+    await press(page.locator('[onclick*="load_google_map"]').first(), { timeout: ACTION_TIMEOUT_MS });
     return (await waitShown("#map .gm-style", 15000)) ? null : 'Pressed "Go", but the map didn\'t load';
   });
   if (!mapShown) return results;
-  await page.waitForTimeout(2000);
+  await settled(page, 2000);
 
   if (!(await check("Roof: pin your roof, then Next", '[onclick*="nextGoogleMapToDraw"]', async () => {
-    await page.locator('[onclick*="nextGoogleMapToDraw"]').first().click({ timeout: ACTION_TIMEOUT_MS });
+    await press(page.locator('[onclick*="nextGoogleMapToDraw"]').first(), { timeout: ACTION_TIMEOUT_MS });
     return (await waitShown("#google-map-option3", 5000)) ? null : 'Pressed "Next", but the roof drawing step didn\'t open';
   }))) return results;
 
@@ -3423,9 +3601,9 @@ async function testSolarJourney(
     const corners = [[cx - d, cy - d], [cx + d, cy - d], [cx + d, cy + d], [cx - d, cy + d]];
     // A phone visitor taps; a tap and a mouse click reach the map differently
     const touch = await page.evaluate(() => navigator.maxTouchPoints > 0).catch(() => false);
-    const press = (x: number, y: number) => (touch ? page.touchscreen.tap(x, y) : page.mouse.click(x, y));
+    const pressAt = (x: number, y: number) => (touch ? page.touchscreen.tap(x, y) : page.mouse.click(x, y));
     for (const [x, y] of corners) {
-      await press(x, y);
+      await pressAt(x, y);
       await page.waitForTimeout(400);
     }
     // Closed with a "Done" button (#finish-roof-btn on cd-me, unnamed on Holgate),
@@ -3433,8 +3611,8 @@ async function testSolarJourney(
     const doneButton =
       (await firstVisible("#finish-roof-btn")) ??
       (await firstVisible('#google-map-option3 button:has-text("Done"), #google-map-option3 a:has-text("Done")'));
-    if (doneButton) await doneButton.click({ timeout: ACTION_TIMEOUT_MS });
-    else await press(corners[0][0], corners[0][1]);
+    if (doneButton) await press(doneButton, { timeout: ACTION_TIMEOUT_MS });
+    else await pressAt(corners[0][0], corners[0][1]);
     if (await waitShown("#google-map-option4", 5000)) return null;
     // Seen on DDJ, cd-me, Holgate and Cambridge Solar: Google removed the drawing
     // tool from Google Maps (3.65), so no visitor can draw their roof
@@ -3446,13 +3624,13 @@ async function testSolarJourney(
 
   if (!(await check("Roof: drawn roof, Done", '[onclick*="onRoofAreaDrawn"]', async () => {
     const area = (await page.locator("#google-map-option4").first().innerText().catch(() => "")).replace(/\s+/g, " ");
-    await page.locator('#google-map-option4 [onclick*="onRoofAreaDrawn"]').first().click({ timeout: ACTION_TIMEOUT_MS });
+    await press(page.locator('#google-map-option4 [onclick*="onRoofAreaDrawn"]').first(), { timeout: ACTION_TIMEOUT_MS });
     if (!(await waitShown("#get-fixed-price-btn", 5000))) return 'Pressed "Done", but the next button didn\'t appear';
     return /roof area\s*:\s*0\s*m/i.test(area) ? "The roof was drawn, but the page worked out its area as 0 m²" : null;
   }))) return results;
 
   if (!(await check("Roof: Next (saves the map picture)", "#get-fixed-price-btn", async () => {
-    await page.locator("#get-fixed-price-btn").first().click({ timeout: ACTION_TIMEOUT_MS });
+    await press(page.locator("#get-fixed-price-btn").first(), { timeout: ACTION_TIMEOUT_MS });
     return (await waitShown("#roof-pitch", 20000)) ? null : 'Pressed "Next", but the roof pitch question didn\'t open (saving the map picture may have failed)';
   }))) return results;
 
@@ -3466,7 +3644,7 @@ async function testSolarJourney(
     if (visible.length === 0) throw new Error("the question has no answers to pick");
     const answer = answers.nth(visible[Math.floor(Math.random() * visible.length)]);
     const label = ((await answer.innerText().catch(() => "")) || (await answer.getAttribute("value")) || "").trim();
-    await answer.click({ timeout: ACTION_TIMEOUT_MS });
+    await press(answer, { timeout: ACTION_TIMEOUT_MS });
     return label;
   };
 
@@ -3700,7 +3878,7 @@ async function testFinalActionButtons(
     if (i > 0 && page.url() !== resultsPageUrl) {
       try {
         await page.goto(resultsPageUrl, { waitUntil: "domcontentloaded", timeout: 15000 });
-        await page.waitForTimeout(800);
+        await settled(page, 800);
         await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => {});
       } catch (err) {
         log(`could not return to the results page before testing "${btn.label}": ${err}`);
@@ -3746,7 +3924,7 @@ async function testFinalActionButtons(
         try {
           log(`selecting the product/option for "${btn.label}" first...`);
           await clickFirstVisibleMatch(frame, btn.selectSelector);
-          await page.waitForTimeout(600);
+          await settled(page, 600);
         } catch (err) {
           log(`could not select the product/option for "${btn.label}" (trying the button anyway): ${err}`);
         }
@@ -3766,13 +3944,13 @@ async function testFinalActionButtons(
           const candidate = sameText.nth(k);
           if (!(await candidate.isVisible().catch(() => false))) continue;
           await candidate.scrollIntoViewIfNeeded().catch(() => {});
-          await candidate.click({ timeout: ACTION_TIMEOUT_MS }).catch(() => candidate.click({ timeout: ACTION_TIMEOUT_MS, force: true }));
+          await press(candidate, { timeout: ACTION_TIMEOUT_MS }).catch(() => press(candidate, { timeout: ACTION_TIMEOUT_MS, force: true }));
           log(`"${btn.label}" - its selector matched only hidden copies; clicked a visible "${label}" instead`);
           return;
         }
         throw err;
       });
-      await page.waitForTimeout(1200);
+      await settled(page, 1200);
       await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => {});
 
       if (process.env.WBT_DEBUG_HTML) {
@@ -3905,7 +4083,7 @@ async function testFinalActionButtons(
           const note = `uploaded the test photo into ${uploaded} upload box${uploaded === 1 ? "" : "es"}`;
           log(`"${btn.label}" - ${note}`);
           followUpAllNotes.push(note);
-          await page.waitForTimeout(800);
+          await settled(page, 800);
         }
         const followUpHtml = await getAllFramesHtml(page);
         if (!followUpHtml.trim()) break;
@@ -4012,7 +4190,7 @@ async function testFinalActionButtons(
             followUpAllNotes.push(...roundNotes);
           }
           filledFollowUpForm = true;
-          await page.waitForTimeout(1200);
+          await settled(page, 1200);
           await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => {});
           finalScreenshotPath = `${screenshotDir}/final_action_${i + 1}_followup.png`;
         } catch (err) {
@@ -4157,8 +4335,8 @@ async function testFinalActionButtons(
                 if (!(await copy.isVisible().catch(() => false))) continue;
                 tried++;
                 await copy.evaluate((el) => el.scrollIntoView({ block: "center" })).catch(() => {});
-                await page.waitForTimeout(400);
-                await copy.click({ timeout: 4000 }).catch(() => copy.evaluate((el) => (el as HTMLElement).click()).catch(() => {}));
+                await settled(page, 400);
+                await press(copy, { timeout: 4000 }).catch(() => copy.evaluate((el) => (el as HTMLElement).click()).catch(() => {}));
                 await page.waitForURL((u) => /survey/i.test(u.pathname), { timeout: 10000 }).catch(() => {});
               }
               if (/survey/i.test(new URL(page.url()).pathname)) {
@@ -4235,7 +4413,19 @@ async function testFinalActionButtons(
  * and continue, not abandon the whole form. Only throws if EVERY action
  * failed, meaning the AI's plan was entirely unusable on this page.
  */
-async function applyActions(page: Page, plannedActions: PlannedAction[]): Promise<string[]> {
+// The visible text of a picked answer ("Mains gas"), for radios from their label
+const ANSWER_LABEL_SCRIPT = new Function(
+  "el",
+  `var label = el.labels && el.labels[0];
+  var text = (label && label.innerText) || el.innerText || el.value || el.getAttribute("aria-label") || "";
+  return text.trim().replace(/\\s+/g, " ").slice(0, 80);`
+) as (el: Element) => string;
+const FORWARD_LABEL = /^(next|continue|submit|search|find( address)?|confirm|proceed|start|back|get .*quote.*|.*free quote.*)\b/i;
+
+// With a recorder (the funnel's own steps), a failed action is tried again, at most
+// twice per step, after closing whatever covers it. Follow-up forms on the results page
+// pass none: trying those again could send a form twice.
+async function applyActions(page: Page, plannedActions: PlannedAction[], recorder?: RunRecorder): Promise<string[]> {
   const notes: string[] = [];
   // Never press the same answer twice - on a toggle it would un-select it again
   const actions = dropDoubleToggles(plannedActions);
@@ -4251,6 +4441,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
 
   for (let actionIndex = 0; actionIndex < actions.length; actionIndex++) {
     const action = actions[actionIndex];
+    let radioKey: string | null = null;
     if (action.selector) action.selector = fixDoubledQuotes(action.selector);
     if (leftEmpty && action.type === "click") {
       notes.push(`skipped click on "${action.selector}" - "${leftEmpty}" couldn't be filled in, so it would have been sent empty`);
@@ -4296,6 +4487,12 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
           notes.push(`"${action.selector}" isn't a valid id on the page (its markup is broken, e.g. id"..." without "=") - used the element carrying it instead`);
         }
       }
+      if (count === 0 && recorder?.retriesLeft()) {
+        recorder.retry(`${action.type} "${action.selector}"`, "the element isn't on the page yet");
+        await settled(page, 500, 3000);
+        actionIndex--;
+        continue;
+      }
       if (count === 0) {
         notes.push(`selector not found in frame ${action.frame ?? 0}: "${action.selector}"`);
         failedCount++;
@@ -4339,6 +4536,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
       // ~5s per field for elements that never became visible - give a
       // hidden-only target a short window instead.
       const actionTimeout = selector === action.selector ? 1500 : ACTION_TIMEOUT_MS;
+      await bringIntoView(frame.locator(selector).first());
 
       // Found via real testing: the model ticked all 4 answers of a
       // single-choice question. That site jumps to the next question as soon
@@ -4358,6 +4556,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
             continue;
           }
           answeredRadioGroups.add(key);
+          radioKey = key;
         }
       }
 
@@ -4382,7 +4581,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
       if (isFileInput) {
         await uploadTestPhoto(page, frame, selector);
         notes.push(`uploaded the test photo via "${selector}"`);
-        if (actionIndex < actions.length - 1) await page.waitForTimeout(600);
+        if (actionIndex < actions.length - 1) await settled(page, 600);
         continue;
       }
 
@@ -4396,7 +4595,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
         if (inputType === "checkbox" || inputType === "radio") {
           const wantsChecked = !/^(false|0|no|off|)$/i.test((action.value ?? "true").trim());
           if (wantsChecked) {
-            await frame.check(selector, { timeout: actionTimeout }).catch(async () => {
+            await pressCheckbox(frame, selector, actionTimeout).catch(async () => {
               await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
             });
           } else {
@@ -4467,17 +4666,13 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
               );
             }
           } else if (!isRealCheckable) {
-            await frame
-              .locator(selector)
-              .first()
-              .click({ timeout: actionTimeout })
-              .catch(async () => {
+            await press(frame.locator(selector).first(), { timeout: actionTimeout }).catch(async () => {
                 await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
               });
             usedFallback = true;
           } else {
           try {
-            await frame.check(selector, { timeout: actionTimeout });
+            await pressCheckbox(frame, selector, actionTimeout);
           } catch (checkErr) {
             // Three common real-world patterns native .check() can't handle:
             // (1) a plain <div onclick=...> styled to look like a checkbox
@@ -4574,7 +4769,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
                 .evaluateHandle((el) => (el as HTMLInputElement).labels?.[0] ?? el.closest("label") ?? el.parentElement)
                 .catch(() => null);
               const label = labelHandle?.asElement();
-              if (label) await label.click({ timeout: 2000, force: true }).catch(() => {});
+              if (label) await (isTouch(page) ? label.tap({ timeout: 2000, force: true }) : label.click({ timeout: 2000, force: true })).catch(() => {});
             }
             if ((await isChecked()) !== true) {
               notes.push(
@@ -4596,7 +4791,8 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
           if (isReadonly) {
             notes.push(`skipped fill on "${selector}" - field is readonly (already pre-filled)`);
           } else {
-            await frame.fill(selector, action.value ?? "", {
+            // QA submit runs: the placeholder email the AI planned with becomes the secret test email
+            await frame.fill(selector, realFillValue(action.value ?? "", currentIdentity()), {
               timeout: actionTimeout,
             });
             // Some sites reformat a field on blur (seen in practice: a phone
@@ -4616,7 +4812,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
               .locator(selector)
               .inputValue()
               .catch(() => null);
-            const intendedValue = action.value ?? "";
+            const intendedValue = realFillValue(action.value ?? "", currentIdentity());
             // Only revert when the site made the value LONGER (e.g. force-
             // prefixing a country code without checking one is already
             // there, turning "+15551234567" into "+44+15551234567") - that
@@ -4648,7 +4844,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
         case "click":
           if (await isSkipLink(frame, selector)) {
             notes.push(`didn't press "${selector}" - it's the page's "Skip to content" link, not part of the quote. Waited for the page to finish loading instead`);
-            await page.waitForTimeout(3000);
+            await settled(page, 3000);
             break;
           }
           try {
@@ -4678,14 +4874,23 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
                   }, wanted)
                   .catch(() => false)
               : false;
-            await frame.click(inner ? '[data-wbt-inner-click="1"]' : selector, { timeout: actionTimeout });
+            await press(frame.locator(inner ? '[data-wbt-inner-click="1"]' : selector).first(), { timeout: actionTimeout });
           } catch (clickErr) {
             // A fixed-position widget (e.g. a chat bubble) overlapping the
             // target is a real usability issue worth surfacing, but it
             // shouldn't stop us from verifying the rest of the funnel - a
             // real visitor can often still tap through or around it, so
             // force the click through instead of giving up here.
-            if (String(clickErr).includes("intercepts pointer events")) {
+            const blocker = blockerFromError(clickErr);
+            if (blocker) {
+              // Close the cookie banner / pop-up in the way and press again, as a visitor would
+              const dismissed = await dismissOverlay(page, frame.locator(selector).first());
+              recorder?.overlay(action.selector, blocker, dismissed);
+              if (dismissed && recorder?.retriesLeft()) {
+                recorder.retry(`click "${action.selector}"`, `it was covered by ${blocker}`);
+                actionIndex--;
+                continue;
+              }
               // force:true would still dispatch the click at the element's
               // on-screen coordinates, which the overlay physically covers
               // - it would silently click the overlay instead. Calling the
@@ -4695,7 +4900,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
               // locator threw "strict mode violation" and failed the step
               await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
               notes.push(
-                `click on "${selector}" was blocked by an overlapping element and had to bypass it - worth checking this on the live site`
+                `click on "${selector}" was blocked by ${blocker} and had to bypass it - worth checking this on the live site`
               );
             } else if (String(clickErr).includes("element is not stable")) {
               // Found via real testing on mobile: a CTA inside a looping
@@ -4728,6 +4933,13 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
       }
       }
     } catch (err) {
+      if (recorder?.retriesLeft()) {
+        recorder.retry(`${action.type} "${action.selector}"`, String(err));
+        if (radioKey) answeredRadioGroups.delete(radioKey);
+        await settled(page, 500, 3000);
+        actionIndex--;
+        continue;
+      }
       notes.push(`action failed (${action.type} ${action.selector} in frame ${action.frame ?? 0}): ${err}`);
       failedCount++;
       if (action.type === "fill" && action.value) {
@@ -4752,7 +4964,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
     // with no widget state to catch up on - on a 5-6 field contact form the
     // pause was otherwise costing ~2s per step for nothing.
     if (actionIndex < actions.length - 1 && action.type !== "fill") {
-      await page.waitForTimeout(400);
+      await settled(page, 400, 1500);
     }
   }
 
@@ -4762,7 +4974,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[]): Promis
   return notes;
 }
 
-export async function walkFunnel(
+async function walkFunnelInner(
   startUrl: string,
   opts: {
     screenshotDir: string;
@@ -4770,10 +4982,11 @@ export async function walkFunnel(
     browser?: Browser;
     viewport?: ViewportName;
     onProgress?: (message: string) => void;
-    // Use this Twilio number for the whole walk instead of the next one in
-    // the round-robin - lets parallel runs each keep their own number so
-    // one run can never pick up another run's OTP code.
-    phoneNumber?: string;
+    // The walk's access to the shared number pool; by default one of its own
+    otp?: OtpSession;
+    // Same seed = same answers. followPath: the answers the other device picked.
+    answerSeed?: number;
+    followPath?: string[];
     // For a site with several funnels (boiler, heat pump, air con, solar...) the
     // walk starts on the homepage like a real visitor, and this says which one to
     // enter - usually the funnel page's URL, e.g. "https://site.co.uk/ashp-quote/".
@@ -4787,15 +5000,13 @@ export async function walkFunnel(
     // Default true. False ends the walk at the submit: much quicker, and no extra
     // leads from follow-up forms.
     testFinalActions?: boolean;
-    // Whether another test number may be sent a code (not blocked by Twilio, not
-    // over today's limit). Without it, any other configured number may be used.
-    numberAvailable?: (phoneNumber: string) => boolean;
-    // Called right before the site is asked to text the test number (the details
-    // are sent, or "Send code" is pressed) - resolves once that's fine to do. Lets
-    // the server space out codes from the same site without holding back the
-    // whole walk.
-    beforeTexting?: () => Promise<void>;
-  }
+    // Called right before the test number is typed in, so right before the site can
+    // text it - resolves once that's fine to do
+    beforeTexting?: (phoneNumber: string) => Promise<void>;
+  },
+  // Set by walkFunnel (below): may this run submit, and the QA recorder watching it
+  // whyNotLive: in safe mode, what has to change for a real submit (shown in the stop message)
+  qaRun: { live: boolean; qa: QaRunRecorder; whyNotLive?: string }
 ): Promise<WalkResult> {
   const maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
   const viewport = opts.viewport ?? "desktop";
@@ -4803,8 +5014,17 @@ export async function walkFunnel(
   const onProgress = opts.onProgress ?? (() => {});
   mkdirSync(opts.screenshotDir, { recursive: true });
 
-  const twilioNumber = opts.phoneNumber ?? selectTwilioNumber();
   const shouldStop = opts.shouldStop ?? (() => false);
+  // Only true when the QA safety guard passed (see walkFunnel below)
+  const allowLive = qaRun.live;
+  const answerSeed = opts.answerSeed ?? Math.floor(Math.random() * 2 ** 31);
+  const followPath = opts.followPath ?? [];
+  const otp =
+    opts.otp ??
+    createOtpSession(getOtpPool(), { site: new URL(startUrl).hostname, shouldStop, onWaiting: (m) => m && onProgress(m) });
+  // The number this walk plans with. It's only reserved when it's about to be typed in
+  // (see reserveNumber), and can change then if it has reached its limit meanwhile.
+  let twilioNumber = otp.number();
   // Cleared once the walk is inside the funnel (see enterFunnel below)
   let aiEntryHint = opts.entryHint;
   // Messages the site showed in browser pop-ups (alert / confirm). The test browser
@@ -4870,11 +5090,23 @@ export async function walkFunnel(
       : detailsSent
         ? `\n\nYOUR CONTACT DETAILS HAVE ALREADY BEEN SUBMITTED and the site moved on to a new page. If this page shows the quote result - prices, products, packages or a recommended system - the funnel is COMPLETE: set "isComplete": true and click nothing (its buttons are tested separately afterwards). Calculators, estimators or other small forms on that page (e.g. "Estimate system size") are not part of the quote - don't fill them. If this page asks for an SMS code instead, handle that as usual.`
         : "";
-    return askModelForNextActions(framesHtml + alertNote + otpNote + deadEndNote, failedAttempts, twilioNumber, correction, aiEntryHint);
+    return askModelForNextActions(
+      framesHtml + alertNote + otpNote + deadEndNote,
+      failedAttempts,
+      twilioNumber,
+      correction,
+      aiEntryHint,
+      answerNoteFor(answerSeed, currentStep, followPath)
+    );
   };
   if (opts.entryHint) onProgress(`entering the funnel via the link to ${opts.entryHint}`);
   onProgress(
     twilioNumber ? `Twilio number for this run: ${twilioNumber}` : "Twilio not configured for this run"
+  );
+  onProgress(
+    allowLive
+      ? "QA SUBMIT: this run sends the secret test identity; its emails go to the QA inbox only"
+      : "safe mode: this run stops before the contact details are sent (WBT_ALLOW_LIVE_SUBMIT is not true)"
   );
 
   const consoleErrors: string[] = [];
@@ -4902,7 +5134,16 @@ export async function walkFunnel(
     deviceScaleFactor: viewportConfig.deviceScaleFactor,
     userAgent: viewportConfig.userAgent,
   });
+  if (viewportConfig.hasTouch) markTouch(context);
+  // No trace in QA submit runs: a trace records the typed secret test email (rule: never shown)
+  const traceOn = TRACE && !qaRun.qa.identity;
+  if (traceOn) await context.tracing.start({ screenshots: true, snapshots: true }).catch((err) => onProgress(`could not start the trace: ${err}`));
   await context.addInitScript({ content: HIDE_WEBDRIVER_SCRIPT });
+  // Every dataLayer push / gtag event, with the step it happened on (see qa/network.ts)
+  await context
+    .exposeBinding(DATALAYER_BINDING, (_source, event: unknown) => qaRun.qa.recordDataLayer(String(event)))
+    .catch((err) => onProgress(`could not record dataLayer events: ${err}`));
+  await context.addInitScript({ content: DATALAYER_INIT_SCRIPT });
   // Never pay on a live site: payment pages (Stripe payment links, PayPal...) and
   // payment requests (Stripe's API, a site's own /create-stripe/...) are blocked
   // outright, whatever the walk or a results-page button clicks. Seen on ACF: its
@@ -4921,8 +5162,43 @@ export async function walkFunnel(
   // since they don't recognize the custom header, breaking asset loading
   // that has nothing to do with the funnel itself.
   const testHost = new URL(startUrl).host;
+  let blockedSubmits = 0;
+  // While a quote form check runs (formCases.ts), nothing but GET/HEAD leaves the browser
+  const probe: ProbeBlock = { blockAll: false, attempts: 0 };
+  const apiPrices: ApiPriceItem[] = [];
+  const formProbes: FormCase[] = [];
   await context.route("**/*", (route) => {
     const reqUrl = new URL(route.request().url());
+    if (probe.blockAll && !["GET", "HEAD", "OPTIONS"].includes(route.request().method())) {
+      if (looksLikeFormSend(reqUrl, testHost)) probe.attempts++;
+      return route.abort("blockedbyclient");
+    }
+    // QA: tracking hits, CRM and finance calls, saved postcode answers, and contact details
+    // going anywhere but the checked API (see qa/network.ts)
+    qaRun.qa.phone = twilioNumber ?? null;
+    const qaDecision = qaRun.qa.decide(route.request(), reqUrl);
+    if (qaDecision) {
+      return qaDecision.action === "fulfill"
+        ? route.fulfill({ status: qaDecision.status, contentType: qaDecision.contentType, body: qaDecision.body })
+        : route.abort("blockedbyclient");
+    }
+    // Never pay, in any run. Playwright runs the newest route first, so this handler shadows
+    // the payment route registered above - payment requests have to be stopped here too.
+    if (allowLive && isPaymentRequestUrl(reqUrl)) {
+      console.log(`[ai-walker] blocked a payment request: ${route.request().method()} ${reqUrl.href.slice(0, 120)}`);
+      return route.abort();
+    }
+    // Safe mode, second line of defence: whatever was pressed, nothing that carries the
+    // test contact details leaves the browser (auto-save, trackers, a form that submits
+    // itself), and no payment request either.
+    if (
+      !allowLive &&
+      (isPaymentRequestUrl(reqUrl) || carriesContactDetails(route.request().url(), route.request().postData(), twilioNumber))
+    ) {
+      blockedSubmits++;
+      onProgress(`safe mode: stopped a request with contact or payment details (${route.request().method()} ${reqUrl.host}${reqUrl.pathname})`);
+      return route.abort("blockedbyclient");
+    }
     if (sameSiteHost(reqUrl.host) === sameSiteHost(testHost)) {
       route.continue({
         headers: { ...route.request().headers(), "X-WBT-Funnel-Tester": "1" },
@@ -4933,6 +5209,29 @@ export async function walkFunnel(
   });
 
   const page = await context.newPage();
+  let codeReceived = false;
+  let receivedCode: string | null = null;
+  let twilioErrorCode: number | null = null;
+  // Numbers Twilio refused during this walk, and whether the step was already tried
+  // again with another number (done once)
+  const rateLimited = new Set<string>();
+  let otpRetryUsed = false;
+
+  // Every request for an SMS code counts against the number's limit when it's sent
+  context.on("request", (req) => {
+    if (!allowLive || !twilioNumber || !isCodeSendRequest(req.method(), req.url(), codeReceived)) return;
+    otp.recordSend(twilioNumber);
+  });
+  context.on("requestfailed", (req) => {
+    const why = req.failure()?.errorText ?? "failed";
+    // Cancelled by the page itself (it moved on) - not an error
+    if (why !== "net::ERR_ABORTED") recorder.failedRequest(`${why} ${req.method()} ${req.url()}`);
+  });
+  context.on("response", (res) => {
+    if (res.status() >= 400) recorder.failedRequest(`${res.status()} ${res.request().method()} ${res.url()}`);
+    // A Stripe live secret key in what the site sends to the browser (Critical in the QA report)
+    void qaRun.qa.checkResponse(res);
+  });
 
   // Any click that opens a file picker (an "Upload" box) gets the test photo, the
   // way a visitor would pick one - and no native file dialog is left open
@@ -4967,7 +5266,8 @@ export async function walkFunnel(
   const siteAnswerSince = (from: number): string | null =>
     apiCalls.slice(from).reverse().find((c) => {
       const m = c.match(/^2\d\d POST (\S+)/);
-      if (!m) return false;
+      // An answer that says Twilio refused the number isn't the form being accepted
+      if (!m || twilioErrorIn(c, isSendCodeCall(c))) return false;
       try {
         return new URL(m[1]).host.replace(/^www\./, "") === testHost.replace(/^www\./, "");
       } catch {
@@ -5050,18 +5350,58 @@ export async function walkFunnel(
     await dialog.accept().catch(() => {});
   });
 
+  // Product prices in the JSON answers the page gets (the funnel's API, e.g. the Laravel
+  // dashboard's prices), to compare with the prices the page shows (pricing.ts)
+  page.on("response", async (response) => {
+    const req = response.request();
+    if (!["xhr", "fetch"].includes(req.resourceType()) || apiPrices.length >= 200) return;
+    let u: URL;
+    try {
+      u = new URL(response.url());
+    } catch {
+      return;
+    }
+    if (TRACKING_HOST.test(u.hostname) || /twilio|google|facebook|stripe|hotjar|clarity/i.test(u.hostname)) return;
+    if (!/json/i.test(response.headers()["content-type"] ?? "") || response.status() >= 400) return;
+    const stepNow = currentStep;
+    try {
+      const text = await Promise.race([
+        response.text(),
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error("body not available")), 3000)),
+      ]);
+      if (text.length > 2_000_000) return;
+      apiPrices.push(...extractApiPrices(JSON.parse(text), u.pathname, stepNow, 200 - apiPrices.length));
+    } catch {
+      // not JSON, or no longer readable: nothing to compare
+    }
+  });
+
   page.on("response", async (response) => {
     const req = response.request();
     if (!["xhr", "fetch"].includes(req.resourceType())) return;
     let bodyPreview = "";
     try {
-      const text = await response.text();
+      // A body the page never read can hang here once the page has moved on
+      const text = await Promise.race([
+        response.text(),
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error("body not available")), 3000)),
+      ]);
       bodyPreview = text.slice(0, 300);
     } catch {
       bodyPreview = "(could not read body)";
     }
     const entry = `${response.status()} ${req.method()} ${response.url()} -> ${bodyPreview}`;
     apiCalls.push(entry);
+    const trackerAnswer = TRACKING_HOST.test(new URL(response.url()).hostname);
+    const twilioError = trackerAnswer ? null : twilioErrorIn(entry, isSendCodeCall(entry));
+    if (twilioError) {
+      twilioErrorCode = twilioError.code ?? twilioErrorCode;
+      log(`Twilio refused the request${twilioError.code ? ` (error ${twilioError.code})` : " (rate limit)"}`);
+      if (twilioError.rateLimit && twilioNumber) {
+        rateLimited.add(twilioNumber);
+        otp.rateLimited(twilioNumber, twilioError.code ? `Twilio error ${twilioError.code}` : "rate limit");
+      }
+    }
     console.log(`[ai-walker] [api] ${entry}`);
   });
 
@@ -5087,6 +5427,9 @@ export async function walkFunnel(
   // Times every planned action missed on a page that was only a spinner (see the
   // action-failure handling) - waited on rather than reported as a tester failure
   let emptyPageWaits = 0;
+  // Plans in a row whose every button was one the AI made up, and what to tell it next time
+  let wrongGuesses = 0;
+  let guessCorrection: string | undefined;
   const otpNumbers = new Set<string>();
   const otpOutcomes: Record<string, "received" | "missing"> = {};
   // What was already done on each page: per URL, the actions used (by selector)
@@ -5096,10 +5439,34 @@ export async function walkFunnel(
   const doneOnUrl = new Map<string, { actions: Set<string>; texts: Set<string>; repeats: number }>();
   const REPEAT_LIMIT = 6;
 
-  const log =(msg: string) => {
+  const log = (raw: string) => {
+    // The SMS code itself stays out of every log
+    const msg = receivedCode ? raw.split(receivedCode).join("****") : raw;
     console.log(`[ai-walker] ${msg}`);
     onProgress(msg);
   };
+  const recorder = new RunRecorder(log);
+  const answerPath: { step: number; label: string; selector: string }[] = [];
+  let safeStopped = false;
+  let humanCheck = false;
+  let failingScreenshot: string | null = null;
+  let tracePath: string | null = null;
+  let lastUrl: string | null = null;
+
+  // Reserve a number that can be sent a code now, waiting for capacity if every number
+  // is at its limit. Returns the plan with that number in it.
+  const reserveNumber = async (actions: PlannedAction[], exclude?: string[]): Promise<PlannedAction[]> => {
+    const before = twilioNumber;
+    const next = await otp.acquire({ exclude });
+    if (!next) return actions;
+    await opts.beforeTexting?.(next);
+    twilioNumber = next;
+    if (!before || next === before) return actions;
+    log(`using test number ${next} instead of ${before}`);
+    return withNumber(actions, before, next);
+  };
+  const capacityFailure = (err: OtpCapacityError, stepNumber: number) =>
+    /Stopped by user/.test(err.message) ? `Stopped by user at step ${stepNumber}` : `OTP limit at step ${stepNumber}: ${err.message}`;
 
   log(`starting: ${startUrl} (${viewport})`);
 
@@ -5110,11 +5477,12 @@ export async function walkFunnel(
     // load event shouldn't fail a navigation to a page that's otherwise
     // fully rendered and usable.
     await openStartPage(page, startUrl, log);
+    lastUrl = page.url();
     // Some embedded funnel widgets chain several sequential API calls
     // (client lookup -> embed HTML -> config -> styling -> benefits, etc.)
     // before the real form ever renders, so the very first read needs the
     // same generous wait as every later step - not a shorter one.
-    await page.waitForTimeout(1200);
+    await settled(page, 1200);
     await page
       .waitForLoadState("networkidle", { timeout: 4000 })
       .catch(() => {
@@ -5146,6 +5514,9 @@ export async function walkFunnel(
     for (let i = 0; i < maxSteps && !failure; i++) {
       const stepNumber = i + 1;
       currentStep = stepNumber;
+      recorder.step = stepNumber;
+      qaRun.qa.step = stepNumber;
+      lastUrl = page.url();
 
       if (shouldStop()) {
         // An SMS code was just requested and not entered yet: finish that first (up
@@ -5238,7 +5609,7 @@ export async function walkFunnel(
         const uploadedHere = await fillVisibleUploads(page);
         if (uploadedHere > 0) {
           log(`step ${stepNumber} - uploaded the test photo into ${uploadedHere} upload box${uploadedHere === 1 ? "" : "es"}`);
-          await page.waitForTimeout(800);
+          await settled(page, 800);
         }
 
         let html = await getAllFramesHtml(page);
@@ -5248,7 +5619,7 @@ export async function walkFunnel(
           // moment rather than immediately telling the model there's nothing
           // there at all.
           log(`step ${stepNumber} - page looked empty, waiting and retrying read...`);
-          await page.waitForTimeout(3000);
+          await settled(page, 3000);
           html = await getAllFramesHtml(page);
         }
         // If the page looks identical to last iteration, nothing we did
@@ -5265,6 +5636,7 @@ export async function walkFunnel(
             forgottenText = mainFrameText(lastHtml);
           }
           attemptsOnThisPage = [];
+          recorder.newPage();
           consoleErrorMark = consoleErrors.length;
           pageErrorMark = pageErrors.length;
         }
@@ -5292,7 +5664,8 @@ export async function walkFunnel(
         const aiStart = Date.now();
         try {
           log(`step ${stepNumber} - asking AI what to do...`);
-          plan = await ask(html, attemptsOnThisPage);
+          plan = await ask(html, attemptsOnThisPage, guessCorrection);
+          guessCorrection = undefined;
           // An exact-HTML match is too strict to tell "same page" on its own: a
           // chat widget or tracking iframe changing its URL, or an error message
           // flickering, makes the HTML differ even though nothing progressed. Seen
@@ -5479,7 +5852,7 @@ export async function walkFunnel(
             log(
               `step ${stepNumber} - page is still loading/calculating (no interactive elements yet), waiting and re-reading (${waitRetries}/${MAX_WAIT_RETRIES})...`
             );
-            await page.waitForTimeout(3000);
+            await settled(page, 3000);
             continue;
           }
           // Stuck on a spinner while entering the funnel (seen: the quote widget
@@ -5489,10 +5862,11 @@ export async function walkFunnel(
           const typedAnything = steps.some((s) => (s.actions ?? []).some((a) => a.type === "fill" || a.type === "upload"));
           if (!reloadedStuckPage && (stepNumber <= 3 || !typedAnything)) {
             reloadedStuckPage = true;
+            recorder.retry("reload the page", "it was still only loading");
             waitRetries = 0;
             log(`step ${stepNumber} - the page is still only loading - reloading it once and trying again...`);
             await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
-            await page.waitForTimeout(2000);
+            await settled(page, 2000);
             await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
             await closeOpenModals(page);
             continue;
@@ -5542,7 +5916,7 @@ export async function walkFunnel(
       if (plan.isComplete || plan.isBlocked) {
         completed = plan.isComplete === true;
         const screenshotPath = `${opts.screenshotDir}/${stepNumber}_${plan.isComplete ? "complete" : "blocked"}.png`;
-        const { tracking, uiIssues } = await screenshotAndAnalyze(
+        const { tracking, uiIssues, prices } = await screenshotAndAnalyze(
           page,
           screenshotPath,
           viewport,
@@ -5571,14 +5945,15 @@ export async function walkFunnel(
           screenshot: screenshotPath,
           tracking,
           uiIssues,
+          prices,
         });
-        if (plan.isComplete && opts.testFinalActions !== false) {
+        if (plan.isComplete && opts.testFinalActions !== false && allowLive) {
           // The results page has to show something before its buttons are tested -
           // an empty page isn't "no buttons, all fine"
           const blankResults = RESULTS_PAGE_URL.test(page.url()) && !(await waitForResultsContent(page, log));
           if (blankResults) {
             const shot = `${opts.screenshotDir}/results_blank.png`;
-            const saved = await page.screenshot({ path: shot, fullPage: true }).then(() => shot, () => null);
+            const saved = await page.screenshot({ path: shot, fullPage: true, ...(await qaScreenshotMask(page)) }).then(() => shot, () => null);
             const problem =
               "The results page opened but stayed blank - the products and prices never loaded (waited about 35 seconds and reloaded once). A visitor would see an empty page here.";
             log(`step ${stepNumber} - RESULTS PAGE BLANK: ${problem}`);
@@ -5594,22 +5969,103 @@ export async function walkFunnel(
         break;
       }
 
+      // Safe mode: this step would send the contact details (or ask for an SMS code).
+      // The fields are filled in to check they work, but nothing is pressed.
+      if (!allowLive && (plan.needsOtp || typesContactDetails(plan.actions ?? [], twilioNumber))) {
+        const fills = plan.needsOtp ? [] : plan.actions.filter((a) => a.type === "fill" || a.type === "select" || a.type === "check");
+        let warnings: string[] = [];
+        // Validation check first (nothing can be sent while it runs), then the real fill
+        if (!plan.needsOtp && !shouldStop()) {
+          const here = page.url();
+          log(`step ${stepNumber} - checking the form refuses empty and wrong contact details (nothing can be sent)`);
+          const cases = await probeValidation(page, plan.actions ?? [], probe);
+          formProbes.push(...cases);
+          for (const c of cases) log(`  ${c.result}: ${c.test} - ${c.actual}`);
+          if (page.url() !== here) await page.goBack({ timeout: 15_000 }).catch(() => {});
+        }
+        try {
+          warnings = fills.length ? await applyActions(page, fills, recorder) : [];
+          safeStopped = true;
+          failure = `${SAFE_STOP} at step ${stepNumber}: the quote form works up to its contact details on ${page.url()}. They were not sent, so no lead was created. ${qaRun.whyNotLive ?? "To test the rest, set WBT_ALLOW_LIVE_SUBMIT=true."}`;
+        } catch (err) {
+          failure = `Action execution failed at step ${stepNumber}: the contact details couldn't be filled in: ${err}`;
+        }
+        log(`step ${stepNumber} - ${failure}`);
+        const screenshotPath = `${opts.screenshotDir}/${stepNumber}.png`;
+        const { tracking, uiIssues, prices } = await screenshotAndAnalyze(page, screenshotPath, viewport, log, `step ${stepNumber}`, pendingUiChecks);
+        if (!tracking.gtmPresent) gtmPresentThroughout = false;
+        if (!tracking.gtagPresent) gtagPresentThroughout = false;
+        steps.push({
+          stepNumber,
+          url: page.url(),
+          reasoning: plan.reasoning,
+          actions: fills,
+          actionWarnings: warnings,
+          screenshot: screenshotPath,
+          tracking,
+          uiIssues,
+          prices,
+        });
+        // Back keeps the answers: the end of the walk anyway, and nothing can be sent
+        if (safeStopped && !shouldStop()) {
+          const before = steps.at(-2);
+          const answer = answerPath.filter((a) => a.step === before?.stepNumber && !deadEndPicks.includes(a.selector)).at(-1)?.label;
+          const typed = before?.actions.find((a) => a.type === "fill" && a.value && !a.frame);
+          const back = await probeBack(page, typed ? { fill: { selector: typed.selector, value: typed.value! } } : { answer }, probe);
+          formProbes.push(back);
+          log(`  ${back.result}: ${back.test} - ${back.actual}`);
+        }
+        break;
+      }
+
       if (plan.needsOtp) {
         // Code boxes on screen don't mean a code was sent. Seen in practice on a
         // "Phone Verification" page with the boxes AND a "Send code" button: the
         // model went straight to waiting, the site was never asked to text a code,
         // and every attempt timed out. If no send-code request has gone out yet,
         // press that button first (filling an empty phone box if there is one).
-        const codeRequested = apiCalls.some((c) => isSendCodeCall(c));
+        // (Counted when sent, so also while the site's answer is still on its way.)
+        const codeRequested = otp.sendCount(twilioNumber ?? "") > 0 || apiCalls.some((c) => isSendCodeCall(c));
         let lockedPhoneWarning: string | null = null;
-        if (!codeRequested) {
-          await opts.beforeTexting?.();
+        if (!codeRequested && twilioNumber) {
+          // The number may have reached its limit since it was typed in: use another if
+          // this page lets it be changed, else wait for this one
+          const typed: string = twilioNumber;
+          try {
+            const free = await otp.acquire();
+            if (free && free !== typed) {
+              twilioNumber = free;
+              if (await switchPhoneNumberAndResend(page, free)) {
+                log(`step ${stepNumber} - changed the test number to ${free} - ${typed} has reached its limit`);
+              } else {
+                twilioNumber = typed;
+                await otp.acquire({ only: typed });
+              }
+            }
+          } catch (err) {
+            if (!(err instanceof OtpCapacityError)) throw err;
+            failure = capacityFailure(err, stepNumber);
+            log(`ABORT: ${failure}`);
+            break;
+          }
+        }
+        if (!codeRequested && otp.sendCount(twilioNumber ?? "") === 0) {
           const pressed = await pressSendCodeButton(page, twilioNumber);
           if (pressed?.includes(LOCKED_PHONE_NOTE)) lockedPhoneWarning = `Site problem: ${LOCKED_PHONE_NOTE}`;
           if (pressed) {
             log(`step ${stepNumber} - no code had been requested yet - ${pressed}`);
-            await page.waitForTimeout(2500);
+            await settled(page, 1500, 5000);
           }
+        }
+        // The code screen is up but no request for a code was seen: the site's own server
+        // asked Twilio when the form was sent. That is a send too.
+        if (twilioNumber && otp.sendCount(twilioNumber) === 0) otp.recordSend(twilioNumber);
+        // Some sites only show Twilio's refusal as text on the page
+        const pageSays = await page.evaluate(() => document.body.innerText).catch(() => "");
+        if (twilioNumber && !rateLimited.has(twilioNumber) && /max(imum)? send attempts|\b60203\b/i.test(pageSays)) {
+          twilioErrorCode = 60203;
+          rateLimited.add(twilioNumber);
+          otp.rateLimited(twilioNumber, "Twilio error 60203");
         }
         log(`step ${stepNumber} - OTP verification screen detected, fetching code from Twilio...`);
         // A couple of minutes' buffer rather than "now" - the SMS was
@@ -5621,9 +6077,10 @@ export async function walkFunnel(
         // The site's send-code request was refused because Twilio has blocked this
         // number: no code can come, so don't wait for one - go straight to the other number
         const lastSendCall = [...apiCalls].reverse().find((c) => isSendCodeCall(c));
-        const numberBlocked = !!lastSendCall && /temporarily blocked/i.test(lastSendCall);
+        const limited = !!twilioNumber && rateLimited.has(twilioNumber);
+        const numberBlocked = limited || (!!lastSendCall && /temporarily blocked/i.test(lastSendCall));
         if (numberBlocked) {
-          log(`step ${stepNumber} - the site says Twilio has blocked ${twilioNumber} - not waiting for a code, switching number`);
+          log(`step ${stepNumber} - Twilio ${limited ? "has reached its send limit for" : "has blocked"} ${twilioNumber} - not waiting for a code, switching number`);
         }
         let { code, blocked: otpBlocked } = numberBlocked
           ? { code: null as string | null, blocked: false }
@@ -5633,14 +6090,29 @@ export async function walkFunnel(
         // Nothing arrived: if the page lets the number be changed, try once more on
         // the other test number - in case the site or a carrier is blocking this one.
         // Never a number Twilio has blocked: a refused send keeps it blocked longer.
-        const numberAvailable = opts.numberAvailable ?? (() => true);
-        const otherNumber = TWILIO_PHONE_NUMBERS.find((n) => n !== twilioNumber && numberAvailable(n));
-        if (!code && !otpBlocked && otherNumber && !shouldStop()) {
+        // After a refusal for too many sends, the step is tried once with the next number,
+        // waiting for one if they are all at their limit.
+        let otherNumber: string | undefined;
+        if (!code && !otpBlocked && !otpRetryUsed && twilioNumber && !shouldStop()) {
+          try {
+            otherNumber = limited ? await otp.acquire({ exclude: [twilioNumber] }) : otp.tryAcquire({ exclude: [twilioNumber] });
+          } catch (err) {
+            if (!(err instanceof OtpCapacityError)) throw err;
+            log(`step ${stepNumber} - no other test number can be used: ${err.message}`);
+          }
+        }
+        if (otherNumber) {
+          otpRetryUsed = true;
+          const firstNumber = twilioNumber;
+          // Set first, so the send is counted against the right number
+          twilioNumber = otherNumber;
           const switched = await switchPhoneNumberAndResend(page, otherNumber);
+          if (!switched) twilioNumber = firstNumber;
           if (switched) {
-            log(`step ${stepNumber} - no code reached ${twilioNumber} - ${switched}`);
+            log(`step ${stepNumber} - no code reached ${firstNumber} - ${switched}`);
             otpNumbers.add(otherNumber);
-            await page.waitForTimeout(2500);
+            await settled(page, 1500, 5000);
+            if (otp.sendCount(otherNumber) === 0) otp.recordSend(otherNumber);
             ({ code, blocked: otpBlocked } = await fetchOtpFromTwilio(new Date(Date.now() - 30 * 1000).toISOString(), otherNumber, log));
             if (!otpBlocked) otpOutcomes[otherNumber] = code ? "received" : "missing";
             if (code) log(`step ${stepNumber} - the code arrived on the second number ${otherNumber}`);
@@ -5648,11 +6120,15 @@ export async function walkFunnel(
             // The number is locked on this page (seen: a read-only phone box). No
             // "Resend" to the same number: a second code to a number whose first one
             // never arrived is exactly what gets it blocked by Twilio's Fraud Guard.
-            log(`step ${stepNumber} - no code reached ${twilioNumber} and the number can't be changed here - not asking for another code`);
+            log(`step ${stepNumber} - no code reached ${firstNumber} and the number can't be changed here - not asking for another code`);
           }
         }
         // The code this step asked for has been dealt with - a Stop can take effect now
         otpHandledAt = apiCalls.length;
+        if (code) {
+          codeReceived = true;
+          receivedCode = code;
+        }
 
         const otpActions: PlannedAction[] = [];
         if (code && plan.otpFieldSelectors && plan.otpFieldSelectors.length > 0) {
@@ -5714,17 +6190,19 @@ export async function walkFunnel(
               : sendOk === false
                 ? ` The site's own send-code request failed (${sendCall!.slice(0, 160)})`
                 : "";
-          failure = twilioNumber
+          failure = twilioNumber && rateLimited.has(twilioNumber)
+            ? `OTP limit at step ${stepNumber}: Twilio refused to send a code to ${twilioNumber}${twilioErrorCode ? ` (error ${twilioErrorCode})` : ""} - too many codes were sent to it in 10 minutes. The number now rests for 10 minutes.`
+            : twilioNumber
             ? `OTP required at step ${stepNumber} but no code arrived: the site asked for an SMS code, but none reached ${twilioNumber} in time - the site's SMS sending may be broken, or it is limiting repeat requests.${sendNote}`
             : `OTP required at step ${stepNumber} but no code arrived: Twilio is not configured in the funnel tester, so SMS codes can't be received`;
           log(`ABORT: ${failure}`);
         } else if (otpActions.length === 0) {
-          failure = `OTP code ${code} received but the AI didn't provide field selectors to enter it`;
+          failure = `OTP code received but the AI didn't provide field selectors to enter it`;
           log(`ABORT: ${failure}`);
         } else {
           try {
-            otpWarnings = [...otpWarnings, ...(await applyActions(page, otpActions))];
-            await page.waitForTimeout(1200);
+            otpWarnings = [...otpWarnings, ...(await applyActions(page, otpActions, recorder))];
+            await settled(page, 1000);
             await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => {});
             // Sites verify the code with an async request that can take
             // several seconds - found via real testing that reading the page
@@ -5751,10 +6229,10 @@ export async function walkFunnel(
                 otpEntered = true;
                 break;
               }
-              await page.waitForTimeout(1000);
+              await settled(page, 1000);
             }
             if (!otpScreenGone) {
-              const note = `the OTP screen was still showing 15s after submitting code ${code} - the site may have rejected it`;
+              const note = `the OTP screen was still showing 15s after submitting the code - the site may have rejected it`;
               log(`step ${stepNumber} - ${note}`);
               otpWarnings = [...otpWarnings, note];
             }
@@ -5769,14 +6247,14 @@ export async function walkFunnel(
               log(`step ${stepNumber} - ${note}`);
               otpWarnings = [note];
             } else {
-              failure = `Failed to submit OTP code at step ${stepNumber}: ${err}`;
+              failure = `Failed to submit OTP code at step ${stepNumber}: ${String(err).split(code).join("****")}`;
               log(`ABORT: ${failure}`);
             }
           }
         }
 
         const screenshotPath = `${opts.screenshotDir}/${stepNumber}_otp.png`;
-        const { tracking, uiIssues } = await screenshotAndAnalyze(
+        const { tracking, uiIssues, prices } = await screenshotAndAnalyze(
           page,
           screenshotPath,
           viewport,
@@ -5790,15 +6268,28 @@ export async function walkFunnel(
           stepNumber,
           url: page.url(),
           reasoning: plan.reasoning,
-          actions: otpActions,
+          actions: otpActions.map((a) => (a.type === "fill" ? { ...a, value: "****" } : a)),
           actionWarnings: otpWarnings,
           screenshot: screenshotPath,
           tracking,
           uiIssues,
+          prices,
         });
 
         if (failure) break;
         continue;
+      }
+
+      // About to type the test number: reserve one that can be sent a code
+      if (allowLive && typesPhone(plan.actions, twilioNumber)) {
+        try {
+          plan.actions = await reserveNumber(plan.actions);
+        } catch (err) {
+          if (!(err instanceof OtpCapacityError)) throw err;
+          failure = capacityFailure(err, stepNumber);
+          log(`ABORT: ${failure}`);
+          break;
+        }
       }
 
       attemptsOnThisPage = [...attemptsOnThisPage, plan.actions];
@@ -5850,26 +6341,33 @@ export async function walkFunnel(
       // What the visitor could see before these actions - to spot an answer that
       // brings up a "sorry, we can't help" message (see deadEndPicks)
       const visibleBefore = await page.evaluate(() => document.body.innerText).catch(() => "");
-      const apiCallsBefore = apiCalls.length;
+      let apiCallsBefore = apiCalls.length;
       const consoleErrorsBefore = consoleErrors.length;
-      // These actions type the test number and press a button: the site may text it
-      // now, so this is where any wait between codes from the same site happens
-      const numberDigits = (twilioNumber ?? "").replace(/\D/g, "").slice(-9);
-      if (
-        numberDigits.length === 9 &&
-        plan.actions.some((a) => a.type === "fill" && (a.value ?? "").replace(/\D/g, "").endsWith(numberDigits)) &&
-        plan.actions.some((a) => a.type === "click")
-      ) {
-        await opts.beforeTexting?.();
+      // The answers picked, by their visible text, for the other device to repeat
+      const picksHere: typeof answerPath = [];
+      for (const a of plan.actions) {
+        if (a.type === "fill" || a.type === "upload" || FORWARD_OR_SEARCH_SELECTOR.test(a.selector)) continue;
+        const label =
+          a.type === "select"
+            ? a.value ?? ""
+            : await page
+                .frames()
+                [a.frame ?? 0]?.locator(a.selector)
+                .first()
+                .evaluate(ANSWER_LABEL_SCRIPT, undefined, { timeout: 1000 })
+                .catch(() => "");
+        if (label && !FORWARD_LABEL.test(label)) picksHere.push({ step: stepNumber, label, selector: a.selector });
       }
       try {
-        actionWarnings = await applyActions(page, plan.actions);
+        actionWarnings = await applyActions(page, plan.actions, recorder);
+        wrongGuesses = 0;
+        answerPath.push(...picksHere);
         actionsMs = Date.now() - actionsStart;
         const answerPicks = plan.actions.filter(
           (a) => (a.type === "click" || a.type === "check") && !FORWARD_OR_SEARCH_SELECTOR.test(a.selector)
         );
         if (answerPicks.length > 0 && !plan.actions.some((a) => a.type === "fill")) {
-          await page.waitForTimeout(600);
+          await settled(page, 600);
           const visibleAfter = await page.evaluate(() => document.body.innerText).catch(() => "");
           const message = DEAD_END_TEXT.exec(visibleAfter)?.[0];
           if (message && !DEAD_END_TEXT.test(visibleBefore)) {
@@ -5891,7 +6389,7 @@ export async function walkFunnel(
         // chat widgets) never reach networkidle, and measured runs showed
         // click-only steps burning the full 4s cap on almost every step.
         const hadFill = plan.actions.some((a) => a.type === "fill");
-        await page.waitForTimeout(hadFill ? 1200 : 800);
+        await settled(page, hadFill ? 1000 : 600);
         await page.waitForLoadState("networkidle", { timeout: hadFill ? 4000 : 1500 }).catch(() => {
           // persistent background activity on real sites - fine, proceed anyway
         });
@@ -5928,7 +6426,7 @@ export async function walkFunnel(
             log(`step ${stepNumber} - ${note}`);
             actionWarnings.push(note);
             await page.goto(urlBefore, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
-            await page.waitForTimeout(1500);
+            await settled(page, 1500);
           }
         }
         // Only after a "fill" - that's the signature of a search/lookup
@@ -5950,6 +6448,28 @@ export async function walkFunnel(
           plan.actions.some((a) => a.type === "fill" && (a.value ?? "").replace(/\D/g, "").endsWith(phoneDigits)) &&
           plan.actions.some((a) => a.type === "click");
         if (sentPhone && !phoneSentFromPath) phoneSentFromPath = pathOf(urlBefore);
+        // Twilio refused the number as the form was sent, and the form is still here:
+        // try this step once more with the next number
+        if (
+          sentPhone &&
+          twilioNumber &&
+          rateLimited.has(twilioNumber) &&
+          !otpRetryUsed &&
+          pathOf(page.url()) === pathOf(urlBefore)
+        ) {
+          otpRetryUsed = true;
+          const refused: string = twilioNumber;
+          plan.actions = await reserveNumber(plan.actions, [refused]);
+          apiCallsBefore = apiCalls.length;
+          log(`step ${stepNumber} - Twilio refused ${refused} - trying this step once more with ${twilioNumber}`);
+          actionWarnings.push(`Twilio refused ${refused}${twilioErrorCode ? ` (error ${twilioErrorCode})` : ""} - the step was tried again with ${twilioNumber}`);
+          actionWarnings.push(...(await applyActions(page, plan.actions)));
+          await settled(page, 1000);
+          if (rateLimited.has(twilioNumber)) {
+            failure = `OTP limit at step ${stepNumber}: Twilio refused both ${refused} and ${twilioNumber}${twilioErrorCode ? ` (error ${twilioErrorCode})` : ""}. Both numbers now rest for 10 minutes.`;
+            log(`ABORT: ${failure}`);
+          }
+        }
         if (sentPhone) {
           if (sentConsoleMark < 0) sentConsoleMark = consoleErrorsBefore;
           plan.actions.filter((a) => a.type === "click" || a.type === "check").forEach((a) => sentStepActions.add(actionKey(a)));
@@ -5976,6 +6496,10 @@ export async function walkFunnel(
           log(`step ${stepNumber} - contact details sent and the site moved to ${page.url()} - a results page from here on means the quote is complete`);
         }
       } catch (err) {
+        if (err instanceof OtpCapacityError) {
+          failure = capacityFailure(err, stepNumber);
+          log(`ABORT: ${failure}`);
+        }
         // "Every action failed" (all selectors missing, not just one) after a
         // fill-heavy plan (e.g. a contact-form submit) most often means the
         // plan was already stale by the time we got to execute it - the site
@@ -6007,16 +6531,32 @@ export async function walkFunnel(
                 )
                 .catch(() => 99)
             : 99;
+          const tellAiItsGuessWasWrong = () => {
+          recorder.dropRetries();
+          const wrong = plan.actions.map((a) => `"${a.selector}"`).join(", ");
+          guessCorrection = `These selectors do NOT exist on this page, so nothing was pressed: ${wrong}. Do not use them again. Copy the tag, id or class exactly from the HTML above, or use the visible text of the option, e.g. ".card:has-text('Yes')".`;
+          };
           if (isTotalSelectorMiss && visibleControls <= 3 && emptyPageWaits < 5) {
             emptyPageWaits++;
+            // A step can really have only 2 or 3 buttons: wait, but also correct the AI
+            if (visibleControls > 0 && /selector not found/.test(String(err))) tellAiItsGuessWasWrong();
             const note = `the page had almost nothing on it (still loading?) and none of the planned clicks matched - waiting and looking again (${emptyPageWaits}/5)`;
             log(`step ${stepNumber} - ${note}`);
             actionWarnings = [note];
-            await page.waitForTimeout(3000);
+            await settled(page, 3000);
           } else if (isTotalSelectorMiss && visibleControls <= 3) {
             failure = `Blocked at step ${stepNumber}: the page stayed on a loading screen with nothing to click or fill, even after waiting`;
             log(`step ${stepNumber} - ${failure}`);
-          } else {
+          } else if (!failure && isTotalSelectorMiss && /selector not found/.test(String(err)) && wrongGuesses < 2) {
+            // Seen on the Solar funnel: the model made up ".card.not-sure" for a card that
+            // is on the page under another name. Nothing was pressed, so ask it again and
+            // say which names are wrong. That is the AI's mistake, not the website's.
+            wrongGuesses++;
+            tellAiItsGuessWasWrong();
+            const note = `the AI named a button that isn't on the page, nothing was pressed - asking it again (${wrongGuesses}/2)`;
+            log(`step ${stepNumber} - ${note}`);
+            actionWarnings = [note];
+          } else if (!failure) {
             failure = `Action execution failed at step ${stepNumber} (${JSON.stringify(
               plan.actions
             )}): ${err}`;
@@ -6028,7 +6568,7 @@ export async function walkFunnel(
       const settleMs = Date.now() - actionsStart - actionsMs;
       const screenshotStart = Date.now();
       const screenshotPath = `${opts.screenshotDir}/${stepNumber}.png`;
-      const { tracking, uiIssues } = await screenshotAndAnalyze(
+      const { tracking, uiIssues, prices } = await screenshotAndAnalyze(
         page,
         screenshotPath,
         viewport,
@@ -6054,6 +6594,7 @@ export async function walkFunnel(
         screenshot: screenshotPath,
         tracking,
         uiIssues,
+        prices,
       });
 
       if (failure) break;
@@ -6084,6 +6625,20 @@ export async function walkFunnel(
     failure = /^(Site (security certificate problem|not reachable|too slow)|Blocked by the site's firewall)/.test(message) ? message : `Walk crashed: ${err}`;
     log(`${failure.startsWith("Walk crashed") ? "CRASHED" : "ABORT"}: ${failure}`);
   } finally {
+    otp.release();
+    if (!page.isClosed()) lastUrl = page.url();
+    if (failure && !safeStopped && !page.isClosed()) {
+      humanCheck = await page.evaluate<boolean>(HUMAN_CHECK_VISIBLE_SCRIPT).catch(() => false);
+      const shot = `${opts.screenshotDir}/failed.png`;
+      if (await safeScreenshot(page, shot, log)) failingScreenshot = shot;
+    }
+    if (traceOn) {
+      const file = `${opts.screenshotDir}/trace.zip`;
+      await context.tracing.stop({ path: file }).then(
+        () => (tracePath = file),
+        (err) => log(`could not save the trace: ${err}`)
+      );
+    }
     await context.close();
     if (ownBrowser) await browser.close();
   }
@@ -6100,7 +6655,40 @@ export async function walkFunnel(
   if (failure && lastAlert && !/Site message:/.test(failure)) {
     failure = `${failure} | Site message: "${lastAlert}"`;
   }
-  log(`finished: ${startUrl} -> ${completed ? "COMPLETED" : "FAILED"}`);
+  // A pass that needed another try, or that had to press a button through something
+  // covering it, is "flaky": a visitor may well have been stuck there
+  const flaky = completed && (recorder.retries.length > 0 || recorder.overlays.some((o) => !o.dismissed));
+  const stoppedByUser = !!failure && /^Stopped by user/.test(failure);
+  const answers = answerPath.filter((a) => !deadEndPicks.includes(a.selector)).map((a) => a.label);
+  const comparable = (list: string[]) => JSON.stringify(list.map((a) => a.toLowerCase()));
+  const diagnostics: RunDiagnostics = {
+    device: viewport,
+    funnelUrl: opts.entryHint ?? startUrl,
+    outcome: completed ? (flaky ? "flaky" : "passed") : safeStopped ? "not_submitted" : stoppedByUser ? "stopped" : "failed",
+    reason:
+      safeStopped || stoppedByUser
+        ? null
+        : classifyFailure(failure, {
+            rateLimited: !!twilioNumber && rateLimited.has(twilioNumber),
+            missingElement: (steps[steps.length - 1]?.actionWarnings ?? []).some((w) => /^selector not found|not visible|^the page had almost nothing on it/.test(w)),
+            unresolvedOverlay: recorder.overlayUnresolvedAt(currentStep),
+            humanCheck,
+          }),
+    lastStep: currentStep,
+    lastStepUrl: lastUrl,
+    failingScreenshot,
+    trace: tracePath,
+    failedRequests: recorder.failedRequests,
+    otpNumber: twilioNumber && otp.sendCount(twilioNumber) > 0 ? twilioNumber : null,
+    otpSends: [...new Set([...otpNumbers, ...rateLimited, twilioNumber ?? ""])].reduce((sum, n) => sum + otp.sendCount(n), 0),
+    twilioErrorCode,
+    retries: recorder.retries,
+    overlays: recorder.overlays,
+    answerPath: answers,
+    sameAnswersAsOtherDevice: followPath.length ? comparable(answers) === comparable(followPath) : null,
+    blockedSubmits,
+  };
+  log(`finished: ${startUrl} (${viewport}) -> ${diagnostics.outcome.toUpperCase()}${diagnostics.reason ? ` [${diagnostics.reason}]` : ""}`);
   // If nothing ever got read (e.g. crashed before any step), don't claim
   // tracking was "present throughout" something that never happened.
   const anyStepsRecorded = steps.length > 0;
@@ -6110,6 +6698,9 @@ export async function walkFunnel(
     completed,
     failure,
     steps,
+    answerSteps: answerPath.filter((a) => !deadEndPicks.includes(a.selector)).map((a) => ({ step: a.step, label: a.label })),
+    allAnswers: answerPath.map((a) => a.label),
+    deadEndAnswers: answerPath.filter((a) => deadEndPicks.includes(a.selector)).map((a) => a.label),
     consoleErrors,
     pageErrors,
     apiCalls,
@@ -6118,7 +6709,95 @@ export async function walkFunnel(
     finalActions,
     otpNumbers: Array.from(otpNumbers),
     otpOutcomes,
+    diagnostics,
+    formProbes,
+    apiPrices,
   };
 }
 
-export { OPENAI_MODEL };
+type WalkOptions = Parameters<typeof walkFunnelInner>[1];
+
+/**
+ * Walks one funnel. QA test mode wraps the walk (see README-QA-TEST-MODE.md):
+ *  1. With WBT_ALLOW_LIVE_SUBMIT=true, the safety guard (qa/guard.ts) decides whether this
+ *     run may really submit. Only then is the secret test identity used; otherwise the run
+ *     stays in safe mode and stops before the contact details are sent.
+ *  2. The walk itself, with the QA recorder watching every request (qa/network.ts).
+ *  3. After a QA submit: the emails Laravel captured for this run are checked.
+ *  4. The QA Test Report is added to the result, and the secret is removed from everything.
+ */
+// The end of the safe-mode stop message: what still stops a real submit. Live submit
+// being off is the usual reason; when it is on, the safety guard's own reasons are given
+// (they never contain the secret or the token).
+function whyNotLive(guardAsked: boolean, guard: GuardResult | null): string {
+  if (!guardAsked) return "To test the rest, set WBT_ALLOW_LIVE_SUBMIT=true.";
+  const reasons = guard?.reasons.filter(Boolean) ?? [];
+  return `Live submit is on, but the safety guard kept this run safe: ${reasons.length ? reasons.join("; ") : "the test identity isn't set up"}. Fix these (see "Ready for real test?" on the website page) to test the rest.`;
+}
+
+export async function walkFunnel(startUrl: string, opts: WalkOptions): Promise<WalkResult> {
+  const progress = opts.onProgress ?? (() => {});
+  const onProgress = (message: string) => progress(redactSecret(message));
+  const guardAsked = liveSubmitAllowed();
+  let guard: GuardResult | null = null;
+  let identity: QaIdentity | null = null;
+  if (guardAsked) {
+    guard = await checkSubmitGuard(startUrl).catch((err) => ({ ok: false, environment: null, reasons: [String(err)], status: null }));
+    if (guard.ok) identity = makeIdentity(newRunId(), TEST_EMAIL);
+    if (identity) {
+      onProgress(`QA safety guard passed (${guard.environment} server): this run submits with the secret test identity, run ${identity.runId}`);
+    } else {
+      onProgress(`QA safety guard: no live submit for this run, it stops before the contact details are sent. Why: ${guard.reasons.join("; ") || "the test identity isn't set up"}`);
+    }
+  }
+  const qa = new QaRunRecorder(identity, guard?.environment ?? null);
+  const result = await runWithIdentity(identity, () => walkFunnelInner(startUrl, { ...opts, onProgress }, { live: !!identity, qa, whyNotLive: whyNotLive(guardAsked, guard) }));
+
+  let messages: MessageCheck | null = null;
+  // Only when the test contact details really reached the API: otherwise there are no emails to wait for
+  if (identity && qa.identitySent && result.diagnostics.outcome !== "not_submitted") {
+    onProgress(`checking the emails Laravel captured for run ${identity.runId}...`);
+    messages = await checkCapturedMessages(identity.runId);
+  }
+  result.qa = buildQaReport({ result, qa, guard, guardAsked, messages });
+  // Prices: sanity checks, and the funnel's rules when its answers follow a rule path.
+  // The funnel's own URL (entryHint) picks the rules; a funnel tested directly uses startUrl.
+  result.pricing = checkPricing(opts.entryHint ?? startUrl, {
+    apiPrices: result.apiPrices ?? [],
+    contactStep: result.steps.find((st) => st.actions.some((a) => a.type === "fill" && (a.value ?? "").includes("@")))?.stepNumber ?? null,
+    completed: result.completed,
+    failure: result.failure,
+    answers: result.diagnostics.answerPath,
+    steps: result.steps,
+    answerSteps: result.answerSteps ?? [],
+    allAnswers: result.allAnswers,
+    deadEndAnswers: result.deadEndAnswers,
+  });
+  const pricingNotes = (severity?: string) => result.pricing!.notes.filter((n) => !severity || n.severity === severity).map((n) => n.text).join("; ");
+  if (result.pricing.status === "fail") onProgress("Pricing check FAILED: " + pricingNotes("fail"));
+  else if (result.pricing.status === "suspicious") onProgress("Pricing: suspicious - " + pricingNotes());
+  result.formCases = buildFormCases({
+    completed: result.completed,
+    failure: result.failure,
+    outcome: result.diagnostics.outcome,
+    steps: result.steps,
+    finalActions: result.finalActions,
+    apiCalls: result.apiCalls,
+    live: !!identity,
+    whyNotLive: result.diagnostics.outcome === "not_submitted" ? whyNotLive(guardAsked, guard) : null,
+    emails: messages ? { checked: messages.checked, count: messages.messages.length, note: messages.reason ?? undefined } : null,
+    probes: result.formProbes ?? [],
+  });
+  onProgress(`QA verdict: ${result.qa.verdict}`);
+  return deepRedact(result);
+}
+
+// Shared with the whole-website design check (siteCheck.ts)
+export {
+  OPENAI_MODEL,
+  HEADLESS,
+  HIDE_WEBDRIVER_SCRIPT,
+  VIEWPORT_CONFIGS,
+  checkUiIssues,
+  qaScreenshotMask as privacyScreenshotOptions,
+};

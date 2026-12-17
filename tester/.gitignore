@@ -9,3 +9,11 @@ screenshots/*
 otp-usage.json
 otp-site-numbers.json
 otp-blocked.json
+otp-pool.json
+otp-pool.json.tmp
+# backups of .env.local, and the QA approved-sites list
+.env.local.bak*
+qa-approved-hosts.json
+qa-submit-sites.json
+# saved AI design notes (can quote a client's contact details)
+site-ui-review-cache.json

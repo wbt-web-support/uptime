@@ -1,0 +1,57 @@
+{
+  "$schema": "./pricing-rules.schema.json",
+  "funnel": "EXAMPLE ONLY - boiler funnel (made-up prices, never used for a real funnel)",
+  "match": "funnels.webuildtrades.com/example-client/boiler",
+  "example": true,
+  "defaults": {
+    "tolerance": 0,
+    "format": "£1,250",
+    "priceLabel": "total|your (fixed )?price|from"
+  },
+  "paths": [
+    {
+      "name": "Gas combi, 3 bedrooms, 1 bathroom",
+      "answers": ["Gas", "Combi", "3", "1"],
+      "expect": {
+        "price": 2450,
+        "nextStep": "postcode|where do you live",
+        "ending": "results"
+      }
+    },
+    {
+      "name": "Gas combi, 3 bedrooms, 1 bathroom, with smart thermostat",
+      "answers": ["Gas", "Combi", "3", "1", "Yes"],
+      "expect": {
+        "price": 2650,
+        "tolerance": 25,
+        "ending": "results"
+      }
+    },
+    {
+      "name": "Oil system boiler, 4 bedrooms (pence shown)",
+      "answers": ["Oil", "System", "4"],
+      "expect": {
+        "price": 3999.99,
+        "format": "£3,999.99"
+      }
+    }
+  ],
+  "disqualify": [
+    {
+      "name": "Not a homeowner",
+      "answers": ["Gas", "Combi", "3", "1", "No"],
+      "expect": {
+        "ending": "disqualified",
+        "endingText": "homeowners only|sorry|can't help"
+      }
+    },
+    {
+      "name": "Postcode outside the area",
+      "answers": ["Gas", "Combi", "3", "1", "Yes", "IV1 1AA"],
+      "expect": {
+        "ending": "disqualified",
+        "endingText": "outside (of )?our (service )?area|don't cover"
+      }
+    }
+  ]
+}

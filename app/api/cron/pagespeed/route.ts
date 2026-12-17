@@ -188,7 +188,7 @@ async function handle(request: NextRequest) {
     return NextResponse.json(summary);
   } catch (err: any) {
     console.error("[cron/pagespeed] error:", err);
-    return NextResponse.json({ error: apiErrorMessage(err) }, { status: 500 });
+    return NextResponse.json({ error: apiErrorMessage(err, "Scheduled · PageSpeed check") }, { status: 500 });
   }
 }
 

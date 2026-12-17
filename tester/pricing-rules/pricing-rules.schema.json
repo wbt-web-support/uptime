@@ -1,0 +1,54 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Funnel pricing and conditions rules",
+  "description": "One file per funnel. Read by tester/src/pricing.ts. Only code and these rules decide whether a price is right - never the AI.",
+  "type": "object",
+  "required": ["funnel", "match", "paths"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "funnel": { "type": "string", "description": "A name for people" },
+    "match": {
+      "type": "string",
+      "description": "The funnel's URL without https://, e.g. funnels.webuildtrades.com/acme/boiler. A funnel whose URL starts with this uses the file."
+    },
+    "example": { "type": "boolean", "description": "true = an example: never used for a real funnel" },
+    "defaults": { "$ref": "#/definitions/expect", "description": "Used by every path unless the path says otherwise" },
+    "paths": { "type": "array", "items": { "$ref": "#/definitions/path" } },
+    "disqualify": {
+      "type": "array",
+      "description": "Answers that must end the funnel without a quote (e.g. homeowner = no, postcode outside the area)",
+      "items": { "$ref": "#/definitions/path" }
+    }
+  },
+  "definitions": {
+    "path": {
+      "type": "object",
+      "required": ["name", "answers", "expect"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "answers": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "description": "The answers in order, as the buttons say them (or the text typed, e.g. a postcode)"
+        },
+        "expect": { "$ref": "#/definitions/expect" }
+      }
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "price": { "type": "number", "description": "Expected price in pounds, e.g. 1250" },
+        "tolerance": { "type": "number", "minimum": 0, "description": "How far off it may be, in pounds (default 0)" },
+        "format": { "type": "string", "description": "How the price must be written, as an example: £1,250 or £1,250.00" },
+        "priceLabel": { "type": "string", "description": "Pattern for the line the price is on, e.g. total|your price. Default: the last price shown" },
+        "nextStep": { "type": "string", "description": "Pattern the step right after the last answer must show" },
+        "ending": { "enum": ["results", "disqualified"] },
+        "endingText": { "type": "string", "description": "For disqualified: pattern the page must show, e.g. sorry|outside our area" }
+      }
+    }
+  }
+}

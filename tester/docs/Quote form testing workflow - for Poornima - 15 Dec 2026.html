@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test submits without messaging the client - for Poornima</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#ffffff; --ink:#18202f; --muted:#5b6474; --line:#e3e6ec;
+    --blue:#2457d6; --blue-soft:#eaf0fe; --blue-line:#cfdcfb;
+    --green:#16794a; --green-soft:#e7f5ee; --green-line:#c7e8d6;
+    --red:#b8401a; --red-soft:#fdeee8; --red-line:#f5d2c4;
+    --amber:#94610a; --amber-soft:#fdf4e1; --amber-line:#f2deb2;
+    --violet:#6a3fc1; --violet-soft:#f1ecfc; --violet-line:#ddd0f6;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+  .wrap{max-width:1120px;margin:0 auto;padding:40px 24px 64px}
+  h1{font-size:32px;line-height:1.2;margin:0 0 8px;letter-spacing:-.01em}
+  h2{font-size:22px;margin:0 0 6px;letter-spacing:-.005em}
+  h3{font-size:16px;margin:0 0 4px}
+  p{margin:0 0 10px}
+  .muted{color:var(--muted)}
+  header{margin-bottom:28px}
+  .tag{display:inline-block;font-size:13px;font-weight:600;color:var(--blue);background:var(--blue-soft);
+    padding:4px 10px;border-radius:999px;margin-bottom:14px}
+  .goal{margin-top:16px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--green);
+    border-radius:var(--radius);padding:16px 20px;font-size:17px}
+  section{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:28px;margin-top:22px}
+  .sec-head{margin-bottom:20px}
+  .num{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;
+    font-size:13px;font-weight:700;flex:none;color:#fff;background:var(--blue)}
+
+  /* ---------- Lanes: today vs test mode ---------- */
+  .lane{border-radius:12px;padding:16px 18px;border:1px solid var(--line)}
+  .lane + .lane{margin-top:14px}
+  .lane-title{display:flex;align-items:center;gap:8px;font-weight:700;margin-bottom:12px}
+  .lane.bad{background:var(--red-soft);border-color:var(--red-line)}
+  .lane.good{background:var(--green-soft);border-color:var(--green-line)}
+  .dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex:none}
+  .flow{display:flex;align-items:stretch}
+  .node{flex:1 1 0;min-width:0;background:#fff;border:1.5px solid var(--line);border-radius:12px;padding:10px;
+    text-align:center;font-size:15px;line-height:1.35;display:flex;flex-direction:column;justify-content:center}
+  .node small{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+  .node.key{border-color:var(--blue-line);background:var(--blue-soft)}
+  .link{flex:none;width:26px;display:flex;align-items:center;justify-content:center;color:#9aa3b2}
+  .link svg{width:20px;height:20px}
+  .fan{flex:1.15 1 0;min-width:0;display:flex;flex-direction:column;gap:6px}
+  .who{border-radius:10px;padding:6px 10px;font-size:14px;display:flex;align-items:center;gap:8px;border:1.5px solid}
+  .who.hit{background:#fff;border-color:var(--red);color:var(--red);font-weight:600}
+  .who.safe{background:#fff;border-color:var(--green);color:var(--green);font-weight:600}
+  .who.off{background:transparent;border-style:dashed;border-color:#b9c0cc;color:var(--muted);text-decoration:line-through}
+  .who svg{width:16px;height:16px;flex:none}
+  .lane-note{margin:12px 0 0;font-size:14px}
+
+  /* ---------- Selenium answer ---------- */
+  .answer{border-radius:12px;background:var(--blue-soft);border:1px solid var(--blue-line);padding:16px 20px;font-size:17px;margin-bottom:16px}
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .list{border-radius:12px;padding:16px 18px;border:1px solid var(--line)}
+  .list ul{margin:8px 0 0;padding:0;list-style:none}
+  .list li{padding:6px 0 6px 30px;position:relative;font-size:15px;border-top:1px solid rgba(0,0,0,.05)}
+  .list li:first-child{border-top:0}
+  .list li::before{position:absolute;left:0;top:7px;width:20px;height:20px;border-radius:50%;
+    display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#fff}
+  .list.browser{background:var(--violet-soft);border-color:var(--violet-line)}
+  .list.browser li::before{content:"✓";background:var(--violet)}
+  .list.server{background:var(--amber-soft);border-color:var(--amber-line)}
+  .list.server li::before{content:"!";background:var(--amber)}
+  .fit{margin:14px 0 0;font-size:15px;color:var(--muted)}
+
+  /* ---------- Swimlane: one test ---------- */
+  .swim{display:grid;grid-template-columns:1fr 44px 1fr;row-gap:10px}
+  .swim .head{grid-row:1;font-weight:700;font-size:14px;text-transform:uppercase;letter-spacing:.04em;padding:0 0 6px;border-bottom:2px solid}
+  .swim .head.tool{grid-column:1;color:var(--violet);border-color:var(--violet)}
+  .swim .head.srv{grid-column:3;color:var(--amber);border-color:var(--amber)}
+  .step{border-radius:12px;padding:10px 14px;border:1px solid;font-size:15px}
+  .step b{display:block}
+  .step span{font-size:13px;color:var(--muted)}
+  .step.t{grid-column:1;background:var(--violet-soft);border-color:var(--violet-line)}
+  .step.s{grid-column:3;background:var(--amber-soft);border-color:var(--amber-line)}
+  .step.c{grid-column:1 / 4;background:var(--green-soft);border-color:var(--green-line)}
+  .mid{grid-column:2;display:flex;align-items:center;justify-content:center}
+  .mid .num{width:28px;height:28px;background:var(--ink)}
+  .r1{grid-row:2}.r2{grid-row:3}.r3{grid-row:4}.r4{grid-row:5}.r5{grid-row:6}.r6{grid-row:7}.r7{grid-row:8}.r8{grid-row:9}.r9{grid-row:10}
+  .step.c.r9{padding-left:58px;position:relative}
+  .step.c .num{position:absolute;left:14px;top:50%;transform:translateY(-50%);background:var(--green);width:28px;height:28px}
+
+  /* ---------- Table ---------- */
+  .tbl{border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  table{width:100%;border-collapse:collapse;font-size:15px}
+  th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:#fbfcfd}
+  tr:last-child td{border-bottom:0}
+  td.real{color:var(--red)}
+  td.test{color:var(--green);font-weight:600}
+
+  /* ---------- Cards ---------- */
+  .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+  .rule{border:1px solid var(--line);border-radius:12px;padding:16px;background:#fff}
+  .rule .ic{width:36px;height:36px;border-radius:10px;display:flex;align-items:center;justify-content:center;margin-bottom:10px}
+  .rule .ic svg{width:20px;height:20px}
+  .rule p{font-size:14px;color:var(--muted);margin:0}
+
+  /* ---------- Proof checks ---------- */
+  .proof{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0;padding:0;list-style:none;counter-reset:p}
+  .proof li{counter-increment:p;border:1px solid var(--line);border-radius:12px;padding:14px 14px 14px 52px;position:relative;font-size:15px;background:#fbfcfd}
+  .proof li::before{content:counter(p);position:absolute;left:14px;top:13px;width:26px;height:26px;border-radius:50%;
+    background:var(--green);color:#fff;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center}
+  .proof span{display:block;font-size:13px;color:var(--muted)}
+  .then{margin:14px 0 0;font-size:15px}
+
+  /* ---------- Phases ---------- */
+  .phases{list-style:none;margin:0;padding:0;position:relative}
+  .phases::before{content:"";position:absolute;left:15px;top:8px;bottom:8px;width:2px;background:var(--line)}
+  .phases li{position:relative;padding:0 0 18px 50px}
+  .phases li:last-child{padding-bottom:0}
+  .phases .num{position:absolute;left:2px;top:0;border:3px solid #fff;width:28px;height:28px}
+  .phases p{font-size:14px;color:var(--muted);margin:2px 0 0}
+
+  /* ---------- Checklist ---------- */
+  .check{display:grid;grid-template-columns:1fr 1fr;gap:10px 24px;margin:0;padding:0;list-style:none}
+  .check li{display:flex;gap:10px;align-items:flex-start;font-size:15px}
+  .box{flex:none;width:18px;height:18px;border:2px solid #b7bfcc;border-radius:5px;margin-top:3px}
+
+  footer{margin-top:22px;background:var(--ink);color:#e9edf3;border-radius:var(--radius);padding:22px 26px;display:flex;gap:16px;align-items:center}
+  footer .ic{flex:none;width:42px;height:42px;border-radius:10px;background:rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center}
+  footer .ic svg{width:22px;height:22px}
+  footer p{margin:0;font-size:15px}
+  footer code{background:rgba(255,255,255,.12);padding:2px 6px;border-radius:5px;font-size:14px}
+
+  @media (max-width:900px){
+    .flow{flex-direction:column}
+    .node,.fan{flex:none}
+    .link{width:auto;height:24px}
+    .link svg{transform:rotate(90deg)}
+    .grid4,.proof{grid-template-columns:1fr 1fr}
+  }
+  @media (max-width:640px){
+    .wrap{padding:24px 14px 40px}
+    h1{font-size:26px}
+    section{padding:20px 16px}
+    .two,.grid4,.proof,.check{grid-template-columns:1fr}
+    .swim{grid-template-columns:36px 1fr}
+    .swim .head{display:none}
+    .step.t,.step.s{grid-column:2}
+    .step.c{grid-column:1 / 3}
+    .mid{grid-column:1}
+    .step span::before{content:attr(data-who) " · ";font-weight:600}
+    th,td{padding:9px 10px;font-size:14px}
+  }
+  @media print{
+    body{background:#fff}
+    section,footer,.lane{break-inside:avoid}
+    footer{color:#000;background:#fff;border:1px solid var(--line)}
+    footer .ic{display:none}
+    footer code{background:#eee}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <span class="tag">For Poornima · 15 Dec 2026</span>
+    <h1>Test submits without messaging the client</h1>
+    <p class="muted">Your tool already clicks through the funnels, fills every detail (with the dummy bank details) and handles OTP with the two company numbers. The one thing missing: when it presses <b>Submit</b>, the website's owner and admin get the message.</p>
+    <div class="goal"><b>The goal:</b> every message is still really created, so we can check it is right, but it goes to a company test inbox, never to the client's owner or admin.</div>
+  </header>
+
+  <!-- 1. Today vs test mode -->
+  <section>
+    <div class="sec-head">
+      <h2>1. What changes</h2>
+      <p class="muted">Same tool, same clicks. The only difference is what the server does after Submit.</p>
+    </div>
+
+    <div class="lane bad">
+      <div class="lane-title"><span class="dot" style="background:var(--red)"></span>Today</div>
+      <div class="flow">
+        <div class="node">Your tool<small>clicks + fills details</small></div>
+        <div class="link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></div>
+        <div class="node">Submit<small>booking / purchase</small></div>
+        <div class="link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></div>
+        <div class="node">Laravel server<small>sends the messages</small></div>
+        <div class="link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></div>
+        <div class="fan">
+          <div class="who hit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5h.01"/></svg>Website owner</div>
+          <div class="who hit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5h.01"/></svg>Website admin</div>
+          <div class="who safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Customer (test email)</div>
+        </div>
+      </div>
+      <p class="lane-note">The client gets test bookings by email and SMS.</p>
+    </div>
+
+    <div class="lane good">
+      <div class="lane-title"><span class="dot" style="background:var(--green)"></span>With test mode</div>
+      <div class="flow">
+        <div class="node">Your tool<small>uses the secret <b>test identity</b></small></div>
+        <div class="link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></div>
+        <div class="node">Submit<small>exactly as today</small></div>
+        <div class="link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></div>
+        <div class="node key">Laravel sees "test"<small>builds every message as normal</small></div>
+        <div class="link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></div>
+        <div class="node key">QA inbox + copy<small>owner, admin, customer messages</small></div>
+        <div class="link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13 6l6 6-6 6"/></svg></div>
+        <div class="fan">
+          <div class="who safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Tool checks each message</div>
+          <div class="who off">Website owner</div>
+          <div class="who off">Website admin</div>
+        </div>
+      </div>
+      <p class="lane-note">The owner and admin get nothing. We still see every message they would have got.</p>
+    </div>
+  </section>
+
+  <!-- 2. Selenium -->
+  <section>
+    <div class="sec-head">
+      <h2>2. Is Selenium the answer?</h2>
+    </div>
+    <div class="answer"><b>Selenium can help, but it can't fix the message problem.</b> The messages are sent by the Laravel server after Submit, and no browser tool can see or stop them. The fix is a <b>test mode inside Laravel</b>.</div>
+    <div class="two">
+      <div class="list browser">
+        <h3>A browser tool (Selenium or yours) can</h3>
+        <ul>
+          <li>Open pages, click, fill in details, press Submit</li>
+          <li>Check the thank-you page and take screenshots</li>
+          <li>Ask the server afterwards: "which messages were created?"</li>
+        </ul>
+      </div>
+      <div class="list server">
+        <h3>Only the Laravel server can</h3>
+        <ul>
+          <li>Decide who receives the email and SMS</li>
+          <li>Send test messages to the QA inbox instead</li>
+          <li>Keep test leads out of the CRM, reports, ads and calendar</li>
+        </ul>
+      </div>
+    </div>
+    <p class="fit"><b>So:</b> if your tool is already Selenium, keep it. If it is built on something else and works, there is no need to rewrite it; Selenium is only worth it if the owner wants one standard tool. The new work is the Laravel test mode and one extra "check the messages" step.</p>
+  </section>
+
+  <!-- 3. One test -->
+  <section>
+    <div class="sec-head">
+      <h2>3. One test, step by step</h2>
+      <p class="muted">Purple: the test tool. Amber: the Laravel server. Green: the final check.</p>
+    </div>
+    <div class="swim">
+      <div class="head tool">Test tool</div>
+      <div class="head srv">Laravel server</div>
+
+      <div class="mid r1"><span class="num">1</span></div>
+      <div class="step t r1"><b>Open the funnel page</b><span data-who="Tool">staging first, then agreed live sites</span></div>
+
+      <div class="mid r2"><span class="num">2</span></div>
+      <div class="step t r2"><b>Click through and fill every detail</b><span data-who="Tool">dummy bank details, as today</span></div>
+
+      <div class="mid r3"><span class="num">3</span></div>
+      <div class="step t r3"><b>OTP with a company number</b><span data-who="Tool">as today</span></div>
+
+      <div class="mid r4"><span class="num">4</span></div>
+      <div class="step t r4"><b>Submit with the test identity</b><span data-who="Tool">qa+SECRET@… email + a company test number</span></div>
+
+      <div class="mid r5"><span class="num">5</span></div>
+      <div class="step s r5"><b>Sees the secret: marks the lead as test</b><span data-who="Server">hidden from the client's lists</span></div>
+
+      <div class="mid r6"><span class="num">6</span></div>
+      <div class="step s r6"><b>Builds every message as normal</b><span data-who="Server">same template, same data</span></div>
+
+      <div class="mid r7"><span class="num">7</span></div>
+      <div class="step s r7"><b>Sends them to the QA inbox, keeps a copy</b><span data-who="Server">owner and admin get nothing; CRM, ads, payment skipped or sandbox</span></div>
+
+      <div class="mid r8"><span class="num">8</span></div>
+      <div class="step t r8"><b>Thank-you page shown? Read the messages</b><span data-who="Tool">asks the server for the saved copies</span></div>
+
+      <div class="step c r9"><span class="num">9</span><b>Check and report</b><span data-who="Check">every message created · right name, product, price and date · nothing sent to real people</span></div>
+    </div>
+  </section>
+
+  <!-- 4. Channels -->
+  <section>
+    <div class="sec-head">
+      <h2>4. What test mode does</h2>
+      <p class="muted">Each thing that happens on a real submit, and what happens on a test submit instead.</p>
+    </div>
+    <div class="tbl">
+      <table>
+        <thead><tr><th>On a real submit</th><th>On a test submit</th></tr></thead>
+        <tbody>
+          <tr><td class="real">Email to the website owner and admin</td><td class="test">Built as normal, sent to the QA inbox, copy saved</td></tr>
+          <tr><td class="real">SMS / WhatsApp to the owner and admin</td><td class="test">Text built and saved, not sent to them</td></tr>
+          <tr><td>Email to the customer</td><td class="test">QA inbox, copy saved</td></tr>
+          <tr><td>Lead or booking saved</td><td class="test">Saved as test, hidden from the client, deleted later</td></tr>
+          <tr><td class="real">Sent to the CRM (e.g. HighLevel)</td><td class="test">Skipped, or a test pipeline</td></tr>
+          <tr><td class="real">Ad conversions (Google, Meta)</td><td class="test">Skipped</td></tr>
+          <tr><td class="real">Payment, finance, calendar slot</td><td class="test">Sandbox, or skipped / cancelled</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 5. Safety -->
+  <section>
+    <div class="sec-head">
+      <h2>5. Safety rules</h2>
+    </div>
+    <div class="grid4">
+      <div class="rule">
+        <div class="ic" style="background:var(--blue-soft);color:var(--blue)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3 8 4-16 3 8h4"/></svg></div>
+        <h3>Staging first</h3>
+        <p>Test mode is proven on staging before any test submit on a live client site.</p>
+      </div>
+      <div class="rule">
+        <div class="ic" style="background:var(--red-soft);color:var(--red)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
+        <h3>Fail closed</h3>
+        <p>If a test message can't be sent to the QA inbox, it is blocked. It never falls back to the real owner.</p>
+      </div>
+      <div class="rule">
+        <div class="ic" style="background:var(--violet-soft);color:var(--violet)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/></svg></div>
+        <h3>Secret test identity</h3>
+        <p>Only the secret email plus a company test number switches test mode on. Real customers never can.</p>
+      </div>
+      <div class="rule">
+        <div class="ic" style="background:var(--amber-soft);color:var(--amber)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+        <h3>One site at a time</h3>
+        <p>Live test submits only on agreed sites, slowly, never in loops. The secret stays out of the code.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. Proof -->
+  <section>
+    <div class="sec-head">
+      <h2>6. Proof before any live test submit</h2>
+      <p class="muted">All six must pass on staging.</p>
+    </div>
+    <ol class="proof">
+      <li>Normal customer submit<span>owner and admin still get their messages</span></li>
+      <li>Test identity submit<span>owner and admin get nothing; QA inbox has everything</span></li>
+      <li>Wrong secret<span>treated as a normal customer</span></li>
+      <li>Routing broken on purpose<span>message blocked and logged, not sent</span></li>
+      <li>Queued and later messages<span>reminders and follow-ups are caught too</span></li>
+      <li>No side effects<span>not in client lists, CRM, ads or calendar</span></li>
+    </ol>
+    <p class="then"><b>Then:</b> one live pilot site, one test submit, watched by the person who looks after that client. Then the next site.</p>
+  </section>
+
+  <!-- 7. Phases -->
+  <section>
+    <div class="sec-head">
+      <h2>7. Build plan</h2>
+      <p class="muted">One phase at a time; check the result before starting the next.</p>
+    </div>
+    <ol class="phases">
+      <li><span class="num">0</span><b>Find every message the code sends</b><p>Read-only list: email, SMS, WhatsApp, CRM, webhooks, payments. Also: do any come from another system, such as HighLevel?</p></li>
+      <li><span class="num">1</span><b>Test identity + "is test" on the lead</b><p>The server recognises the secret test submit.</p></li>
+      <li><span class="num">2</span><b>Send test messages to the QA inbox</b><p>Email redirected, SMS held back, CRM/ads/payment skipped or sandbox, all copies saved.</p></li>
+      <li><span class="num">3</span><b>"Check the messages" step in your tool</b><p>The tool reads the saved copies and checks each one.</p></li>
+      <li><span class="num">4</span><b>One live pilot site</b><p>One watched test submit.</p></li>
+      <li><span class="num">5</span><b>All sites, weekly</b><p>One at a time, with a clear report per run.</p></li>
+    </ol>
+  </section>
+
+  <!-- 8. Questions -->
+  <section>
+    <div class="sec-head">
+      <h2>8. Questions to answer first</h2>
+    </div>
+    <ul class="check">
+      <li><span class="box"></span>What is your current tool built with?</li>
+      <li><span class="box"></span>Which messages go out on Submit, and to whom?</li>
+      <li><span class="box"></span>Does any other system send them (HighLevel, PHP server)?</li>
+      <li><span class="box"></span>How do the dummy bank details work on live?</li>
+      <li><span class="box"></span>Any finance or calendar booking in the funnels?</li>
+      <li><span class="box"></span>Which company inbox is the QA inbox?</li>
+      <li><span class="box"></span>OK to add an "is test" column and a messages table?</li>
+      <li><span class="box"></span>Which live pilot site, and who watches it?</li>
+    </ul>
+  </section>
+
+  <footer>
+    <div class="ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h6"/></svg></div>
+    <p><b>Full technical details</b>, with Laravel and Selenium code, are in <code>Quote form testing with Selenium - for Poornima - 15 Dec 2026.md</code>. Give it to your Claude Code: it starts by listing every message the code sends, and asks you the open questions first.</p>
+  </footer>
+
+</div>
+</body>
+</html>

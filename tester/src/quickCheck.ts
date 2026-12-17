@@ -4,6 +4,7 @@
 // own postcode lookup answers, the checkout's Stripe key is live (not a test key)
 // and phone links work. Takes ~30 seconds; never creates a lead or a payment.
 
+import { TEST_POSTCODE } from "./testPostcode";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 
 export type QuickCheckStatus = "ok" | "problem" | "skipped";
@@ -23,7 +24,7 @@ export interface QuickCheckResult {
 }
 
 const HEADLESS = process.env.WBT_HEADLESS !== "false";
-const POSTCODE = "SW1A 1AA";
+const POSTCODE = TEST_POSTCODE;
 
 // Payment pages and payment requests are refused outright - this check never pays
 const PAYMENT_HOST =

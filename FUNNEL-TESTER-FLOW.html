@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funnel tester flow</title>
+<meta name="claude:search" content="An interactive explainer of how an automated quote-funnel test runs, from adding a website to acting on the report. Step through the flow or play it, and switch the safety checks between red and green to see whether the test stops before Submit or submits as a test. Below the flow: what is always blocked, the readiness checklist and who does what. A dark plum flowchart page with rose highlights.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Inter+Tight:wght@300;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#1a0f1f;--ink:#fff;--soft:#c9bdd6;--dusk:#8f7aa8;--rose:#ff8fa3;--good:#7fe0a8;--line:#3a2a44;--card:#22152a}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font:300 clamp(34px,5vw,52px)/1.05 "Inter Tight",Inter,sans-serif;margin:0 0 10px}
+h2{font:600 clamp(22px,2.6vw,28px)/1.15 "Inter Tight",Inter,sans-serif;margin:0 0 14px}
+p{margin:0 0 12px;max-width:70ch}
+.lead{color:var(--soft);font-size:17px}
+.asof{color:var(--dusk);font-size:14px}
+.stage{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:24px;margin-top:22px;align-items:start}
+@media(max-width:900px){.stage{grid-template-columns:minmax(0,1fr)}}
+.scroll{overflow-x:auto}
+svg.flow{display:block;width:100%;min-width:700px;height:auto}
+.node rect,.node polygon{fill:var(--card);stroke:var(--dusk);stroke-width:1.5;transition:stroke .25s,fill .25s}
+.node text{fill:var(--ink);font-size:15px;font-weight:600;text-anchor:middle}
+.node text.sub{fill:var(--soft);font-size:13px;font-weight:400}
+.node{cursor:pointer}
+.node:focus{outline:none}
+.node:focus-visible rect,.node:focus-visible polygon{stroke:var(--ink);stroke-width:2.5}
+.node.on rect,.node.on polygon{stroke:var(--rose);stroke-width:3;fill:#3a1c33}
+.node.off{opacity:.35}
+.edge{fill:none;stroke:var(--dusk);stroke-width:1.6;transition:stroke .25s,opacity .25s}
+.edge.hot{stroke:var(--rose);stroke-width:2.4}
+.edge.off{opacity:.25}
+.lbl{fill:var(--soft);font-size:13px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}
+.panel h3{font:600 22px/1.2 "Inter Tight",Inter,sans-serif;margin:4px 0 10px}
+.step{color:var(--rose);font-size:14px;font-weight:600}
+.meta{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin-top:14px;font-size:15px}
+.meta dt{color:var(--dusk)}
+.meta dd{margin:0}
+.ctrls{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+button{font:500 16px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--dusk);background:transparent;color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--rose)}
+button:focus-visible{outline:2px solid var(--rose);outline-offset:2px}
+button.main{background:var(--rose);border-color:var(--rose);color:#1a0f1f}
+.gate{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px}
+.gate span{color:var(--soft);font-size:15px}
+.seg{display:inline-flex;border:1px solid var(--dusk);border-radius:10px;overflow:hidden}
+.seg button{border:0;border-radius:0}
+.seg button[aria-pressed=true]{background:var(--dusk);color:var(--bg)}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:24px}
+ul.plain{list-style:none;padding:0;margin:0}
+ul.plain li{padding:10px 0;border-top:1px solid var(--line)}
+.rows .r{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:12px;align-items:baseline;padding:10px 0;border-top:1px solid var(--line)}
+.dot{width:12px;height:12px;border-radius:50%;display:inline-block;transform:translateY(1px)}
+.dot.g{background:var(--good)}.dot.r{background:var(--rose)}.dot.u{background:var(--dusk)}
+.who{color:var(--soft);font-size:14px;text-align:right}
+.note{color:var(--soft);font-size:14px}
+.who4{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}
+.who4 div{border-top:3px solid var(--dusk);padding-top:12px}
+.who4 div:first-child{border-top-color:var(--rose)}
+.who4 b{display:block;font:600 18px "Inter Tight",Inter,sans-serif;margin-bottom:6px}
+footer{color:var(--dusk);font-size:14px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+
+<section class="band">
+  <div class="wrap">
+    <h1>How a funnel test runs</h1>
+    <p class="lead">Every test fills in the quote form like a visitor, then stops before Submit unless all safety checks are green. Click any step, or press Play.</p>
+    <p class="asof">Funnel Tester · as of 17 December 2026</p>
+
+    <div class="stage">
+      <div class="scroll">
+        <svg class="flow" id="flow" viewBox="0 0 960 420" role="img" aria-label="Funnel test flow: add website, run test, quote buttons, walk the form, then a safety gate that either stops before Submit or submits as a test, then the report, then fix or mark known and run again">
+          <defs>
+            <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8f7aa8"/></marker>
+            <marker id="ahh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff8fa3"/></marker>
+          </defs>
+          <g id="edges"></g>
+          <text class="lbl" x="690" y="190" text-anchor="middle">no</text>
+          <text class="lbl" x="828" y="276">yes</text>
+          <text class="lbl" x="252" y="142" text-anchor="middle">run again</text>
+          <g id="nodes"></g>
+        </svg>
+      </div>
+
+      <div class="panel" aria-live="polite">
+        <div class="step" id="pStep"></div>
+        <h3 id="pTitle"></h3>
+        <p id="pText"></p>
+        <dl class="meta">
+          <dt>Who</dt><dd id="pWho"></dd>
+          <dt>You see</dt><dd id="pSee"></dd>
+        </dl>
+        <div class="ctrls">
+          <button id="prev" type="button">Previous</button>
+          <button id="play" type="button" class="main">Play</button>
+          <button id="next" type="button">Next</button>
+        </div>
+        <div class="gate">
+          <span>Safety checks:</span>
+          <div class="seg" role="group" aria-label="Safety checks">
+            <button id="gRed" type="button" aria-pressed="true">Some red</button>
+            <button id="gGreen" type="button" aria-pressed="false">All green</button>
+          </div>
+        </div>
+        <p class="note" style="margin-top:12px">Today the checks are red, so every run stops before Submit.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" style="background:#22152a">
+  <div class="wrap grid3">
+    <div>
+      <h2>Always blocked, in every test</h2>
+      <ul class="plain">
+        <li>Google Analytics, Google Ads and Meta hits are recorded, not sent.</li>
+        <li>Zapier and other CRM calls get a fake "success" and go nowhere.</li>
+        <li>Payment and finance requests (Stripe, Kanda, Humm) are stopped.</li>
+        <li>Contact details sent anywhere but the checked QA API are stopped and reported as Critical.</li>
+        <li>Secrets, tokens, SMS codes and full phone numbers never appear in logs, reports or screenshots.</li>
+      </ul>
+    </div>
+    <div style="grid-column:span 2">
+      <h2>The safety gate: "Ready for real test?"</h2>
+      <div class="rows" id="rows"></div>
+      <p class="note" style="margin-top:10px">Status on 17 December 2026, for funnels.webuildtrades.com. Click a red line on the website page for the steps to fix it.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <h2>Who does what</h2>
+    <div class="who4">
+      <div><b>You</b>Add websites, run tests, switch on "Allow test submits", set the tester's settings, fill in expected tracking events, fix or mark issues as known.</div>
+      <div><b>Poornima (Laravel)</b>Install QA test mode on the staging API, set the QA inbox and mail server, confirm Stripe test mode, run the Laravel tests.</div>
+      <div><b>The client's website</b>Fix script errors, broken buttons, missing tracking and design problems the report lists for the site.</div>
+      <div><b>Tester (us)</b>Anything marked "Tester bug": the tester misread a page or crashed. Restart it and report it.</div>
+    </div>
+  </div>
+</section>
+
+<footer class="band"><div class="wrap">Full guide: FUNNEL-TESTER-GUIDE.md and README-QA-TEST-MODE.md in the project.</div></footer>
+
+<script>
+{
+  const N = {
+    add:    {x:20,  y:40,  w:210, h:78, t:'1. Add website',    s:'Funnels found from homepage'},
+    run:    {x:250, y:40,  w:210, h:78, t:'2. Run test',       s:'Queued, one at a time'},
+    btn:    {x:480, y:40,  w:210, h:78, t:'3. Quote buttons',  s:'Every button clicked'},
+    walk:   {x:710, y:40,  w:230, h:78, t:'4. Walk the form',  s:'Mobile, then desktop'},
+    gate:   {cx:825, cy:200, rw:100, rh:52, t:'All checks', t2:'green?'},
+    safe:   {x:430, y:160, w:230, h:80, t:'5a. Stop before Submit', s:'Nothing sent, reason shown'},
+    submit: {x:710, y:290, w:230, h:90, t:'5b. Submit as a test',   s:'Emails to QA inbox only'},
+    report: {x:430, y:300, w:230, h:80, t:'6. Report',              s:'Why, steps, who'},
+    fix:    {x:20,  y:300, w:260, h:80, t:'7. Fix or mark known',   s:'Then run again'}
+  };
+  const E = [
+    {id:'add-run', d:'M230 79H250'},
+    {id:'run-btn', d:'M460 79H480'},
+    {id:'btn-walk', d:'M690 79H710'},
+    {id:'walk-gate', d:'M825 118V148'},
+    {id:'gate-safe', d:'M725 200H660', br:'red'},
+    {id:'gate-submit', d:'M825 252V290', br:'green'},
+    {id:'safe-report', d:'M545 240V300', br:'red'},
+    {id:'submit-report', d:'M710 340H660', br:'green'},
+    {id:'report-fix', d:'M430 340H280'},
+    {id:'fix-run', d:'M150 300V150H355V118'}
+  ];
+  const STEPS = {
+    add:{n:'Step 1', title:'Add the website', who:'You', see:'"Added with 5 quote funnels: Boiler, Solar…"',
+      text:'On the Funnel Test list. The tester opens the homepage and finds every quote funnel (boiler, solar, EV and so on). Missed one later? Press Find more funnels on the website page.'},
+    run:{n:'Step 2', title:'Press Run test', who:'You press it; the tester runs it', see:'A "Testing…" badge on the website',
+      text:"The website's funnels join a queue and run one at a time. Keep the list tab open until the queue ends: that tab starts each next funnel."},
+    btn:{n:'Step 3', title:'Check the quote buttons', who:'Tester', see:'"4 of 4 working" on the landing page check',
+      text:'Every "Get a quote" button on the homepage is clicked, on desktop and mobile, to check it opens the form. Nothing is filled in.'},
+    walk:{n:'Step 4', title:'Walk the form', who:'Tester (an AI picks the answers)', see:'The live view: progress bar, latest screenshot and step log',
+      text:'An AI reads each page and answers like a visitor, on mobile and then on desktop with the same answers. Tracking hits, CRM calls and payments are caught on the way and never sent.'},
+    gate:{n:'Safety gate', title:'All checks green?', who:'Tester checks; you and Poornima make the lines green', see:'"Ready for real test?" on the website page',
+      text:'Before pressing Submit, the safety guard checks the readiness list: website allowed, live submit on, QA secret, email domain, QA API answering, Laravel set up, Stripe test mode, test phones, tracking events.'},
+    safe:{n:'Step 5a · checks red', title:'Stop before Submit', who:'You and Poornima fix the red lines', see:'"Stopped before submit (safe mode)" and the reasons',
+      text:'The contact details are filled in to check the fields work, then the test stops. No lead, no email, no SMS. The stop message lists exactly which checks were red.'},
+    submit:{n:'Step 5b · checks green', title:'Submit as a test', who:'Tester, with Laravel QA test mode', see:'"Passed" or "N issues found", with the emails checked',
+      text:'The form is sent with a secret test email and a test phone number. Laravel recognises it: emails go only to the QA inbox and the lead is marked as test. Then the thank-you page, results buttons, emails and tracking are checked.'},
+    report:{n:'Step 6', title:'The report', who:'Tester', see:'Full QA report on the website page, All websites summary',
+      text:'Saved on the funnel. Each issue shows what the tester saw, why it happened, numbered steps, who fixes it and how serious it is. The Full QA report also lists pages checked and not checked, each form test, and API prices against page prices.'},
+    fix:{n:'Step 7', title:'Fix it, or mark it as known', who:'You, Poornima or the site\'s developer', see:'Active, Known and All tabs on the website page',
+      text:'Fix what the steps say, or press Mark as known to keep it visible but grey, with a note and an end date. It wakes up again if its details change. Then run the test again.'}
+  };
+  const CHECKS = [
+    ['g','Test submits allowed on this website','You'],
+    ['g','Live submits switched on','You'],
+    ['r','QA test secret: 16+ letters and numbers (too short)','You and Poornima'],
+    ['g','QA API address and token set','You and Poornima'],
+    ['r','QA test email domain: a bare domain, not an email address','You and Poornima'],
+    ['r','QA API reachable on staging (fails the secure connection)','Poornima'],
+    ['u','Laravel QA mode set up (unknown until the API answers)','Poornima'],
+    ['u','Stripe test mode confirmed (unknown until the API answers)','Poornima'],
+    ['g','Test phone numbers available: 2 numbers','You'],
+    ['r','Tracking: expected events filled in (empty for roofing)','You']
+  ];
+
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const nodesG = document.getElementById('nodes');
+  const edgesG = document.getElementById('edges');
+  const el = (tag, attrs) => { const e = document.createElementNS(svgNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+  const txt = (x, y, s, cls) => { const t = el('text', {x, y}); if (cls) t.setAttribute('class', cls); t.textContent = s; return t; };
+
+  for (const e of E) {
+    const p = el('path', {d: e.d, class: 'edge', 'marker-end': 'url(#ah)'});
+    p.id = 'e-' + e.id;
+    edgesG.appendChild(p);
+  }
+  for (const id in N) {
+    const n = N[id];
+    const g = el('g', {class: 'node', tabindex: '0', role: 'button', 'aria-label': STEPS[id].title});
+    g.id = 'n-' + id;
+    if (id === 'gate') {
+      g.appendChild(el('polygon', {points: `${n.cx - n.rw},${n.cy} ${n.cx},${n.cy - n.rh} ${n.cx + n.rw},${n.cy} ${n.cx},${n.cy + n.rh}`}));
+      g.appendChild(txt(n.cx, n.cy - 3, n.t));
+      g.appendChild(txt(n.cx, n.cy + 16, n.t2));
+    } else {
+      g.appendChild(el('rect', {x: n.x, y: n.y, width: n.w, height: n.h, rx: 10}));
+      g.appendChild(txt(n.x + n.w / 2, n.y + n.h / 2 - 4, n.t));
+      g.appendChild(txt(n.x + n.w / 2, n.y + n.h / 2 + 18, n.s, 'sub'));
+    }
+    g.addEventListener('click', () => { stop(); go(id); });
+    g.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); stop(); go(id); } });
+    nodesG.appendChild(g);
+  }
+
+  document.getElementById('rows').innerHTML = CHECKS.map(([c, label, who]) =>
+    `<div class="r"><span class="dot ${c}" aria-label="${c === 'g' ? 'green' : c === 'r' ? 'red' : 'unknown'}"></span><span>${label}</span><span class="who">${who}</span></div>`).join('');
+
+  const saved = window.claude?.hot?.data ?? {};
+  let green = saved.green === true;
+  let cur = typeof saved.cur === 'string' && STEPS[saved.cur] ? saved.cur : 'add';
+  let timer = null;
+
+  const order = () => ['add', 'run', 'btn', 'walk', 'gate', green ? 'submit' : 'safe', 'report', 'fix'];
+
+  function go(id) {
+    cur = id;
+    const path = order();
+    const idx = path.indexOf(id);
+    for (const nid in N) {
+      const g = document.getElementById('n-' + nid);
+      g.classList.toggle('on', nid === id);
+      g.classList.toggle('off', (nid === 'safe' && green) || (nid === 'submit' && !green));
+    }
+    for (const e of E) {
+      const p = document.getElementById('e-' + e.id);
+      const off = (e.br === 'red' && green) || (e.br === 'green' && !green);
+      const [a, b] = e.id.split('-');
+      const hot = !off && idx > 0 && path.indexOf(b) === idx && path.indexOf(a) === idx - 1;
+      p.classList.toggle('off', off);
+      p.classList.toggle('hot', hot);
+      p.setAttribute('marker-end', hot ? 'url(#ahh)' : 'url(#ah)');
+    }
+    const s = STEPS[id];
+    document.getElementById('pStep').textContent = s.n;
+    document.getElementById('pTitle').textContent = s.title;
+    document.getElementById('pText').textContent = s.text;
+    document.getElementById('pWho').textContent = s.who;
+    document.getElementById('pSee').textContent = s.see;
+  }
+
+  function move(d) {
+    const path = order();
+    let i = path.indexOf(cur);
+    if (i < 0) i = 0;
+    go(path[(i + d + path.length) % path.length]);
+  }
+  function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+    document.getElementById('play').textContent = 'Play';
+  }
+  function setGate(g) {
+    green = g;
+    document.getElementById('gGreen').setAttribute('aria-pressed', String(g));
+    document.getElementById('gRed').setAttribute('aria-pressed', String(!g));
+    if (cur === 'safe' && g) cur = 'submit';
+    if (cur === 'submit' && !g) cur = 'safe';
+    go(cur);
+  }
+
+  document.getElementById('prev').addEventListener('click', () => { stop(); move(-1); });
+  document.getElementById('next').addEventListener('click', () => { stop(); move(1); });
+  document.getElementById('play').addEventListener('click', () => {
+    if (timer) { stop(); return; }
+    document.getElementById('play').textContent = 'Pause';
+    if (cur === 'fix') go('add'); else move(1);
+    timer = setInterval(() => { if (cur === 'fix') { stop(); return; } move(1); }, 2600);
+  });
+  document.getElementById('gRed').addEventListener('click', () => setGate(false));
+  document.getElementById('gGreen').addEventListener('click', () => setGate(true));
+  document.addEventListener('keydown', ev => {
+    if (ev.target.closest && ev.target.closest('button,.node')) return;
+    if (ev.key === 'ArrowRight') { stop(); move(1); }
+    if (ev.key === 'ArrowLeft') { stop(); move(-1); }
+  });
+
+  window.claude?.hot?.snapshot?.(() => ({cur, green}));
+  setGate(green);
+}
+</script>
+</body>
+</html>

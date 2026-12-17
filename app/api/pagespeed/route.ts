@@ -232,7 +232,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("PageSpeed API route error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "PageSpeed · Speed check") },
       { status: 500 }
     );
   }

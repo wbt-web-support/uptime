@@ -31,7 +31,7 @@ export async function GET(request: NextRequest) {
     console.error("UI check status error:", error);
     // testerOffline: see /api/funnels/test/status
     return NextResponse.json(
-      { error: apiErrorMessage(error), testerOffline: error?.code === "TESTER_OFFLINE" },
+      { error: apiErrorMessage(error, "Funnel Test · Landing page check progress"), testerOffline: error?.code === "TESTER_OFFLINE" },
       { status: error?.code === "TESTER_OFFLINE" ? 503 : 500 }
     );
   }

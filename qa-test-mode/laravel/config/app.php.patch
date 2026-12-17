@@ -1,0 +1,12 @@
+diff --git a/config/app.php b/config/app.php
+index 372d991..373dde4 100644
+--- a/config/app.php
++++ b/config/app.php
+@@ -207,6 +207,7 @@ return [
+         // App\Providers\BroadcastServiceProvider::class,
+         App\Providers\EventServiceProvider::class,
+         App\Providers\RouteServiceProvider::class,
++        App\QaTestMode\QaTestModeServiceProvider::class, // QA test mode: separate block, see app/QaTestMode/README.md
+         'PHPOpenSourceSaver\JWTAuth\Providers\LaravelServiceProvider',
+ 
+     ],

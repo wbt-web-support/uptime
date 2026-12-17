@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin } from "@/utils/funnel-tester";
 import { runFunnelHealthCheck } from "@/utils/funnel-health";
+import { apiErrorMessage } from "@/utils/api-error";
 
 export const maxDuration = 300;
 
@@ -38,6 +39,6 @@ export async function POST(request: NextRequest) {
     await Promise.all([worker(), worker()]);
     return NextResponse.json({ results });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: apiErrorMessage(err, "Funnel Test · Daily page check") }, { status: 500 });
   }
 }

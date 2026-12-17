@@ -75,7 +75,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (error: any) {
     console.error("GTmetrix API route error:", error);
-    return NextResponse.json({ error: apiErrorMessage(error) }, { status: 500 });
+    return NextResponse.json({ error: apiErrorMessage(error, "GTmetrix · Speed check") }, { status: 500 });
   }
 }
 

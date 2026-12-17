@@ -1,7 +1,9 @@
 // How funnel-tester results are read and labelled. Ported from the funnel-tester
 // project's own dashboard (frontend/app/page.tsx, issues/page.tsx, reports/format.ts,
 // reports/[file]/page.tsx) and its backend's /reports-detail, so this app shows a
-// run the same way that tool does. Safe to import on the client and the server.
+// run the same way that tool does. Safe to
+// import on the client and the server.
+import { catalogEntry, classifyFailure, issueFingerprint, type IssueCode, type IssueSeverity, type IssueWho } from "@/tester/src/issueCatalog";
 
 export interface PlannedActionLike {
   type: string;
@@ -128,6 +130,78 @@ export interface WalkReport {
   gtmPresentThroughout: boolean;
   gtagPresentThroughout: boolean;
   finalActions: FinalActionLike[];
+  // Reports from before this was recorded don't have it
+  diagnostics?: RunDiagnosticsLike;
+}
+
+// Mirrors RunDiagnostics in tester/src/diagnostics.ts
+export interface RunDiagnosticsLike {
+  outcome: "passed" | "flaky" | "failed" | "not_submitted" | "stopped";
+  reason: string | null;
+  lastStep: number;
+  lastStepUrl: string | null;
+  failingScreenshot: string | null;
+  trace: string | null;
+  otpNumber: string | null;
+  twilioErrorCode: number | null;
+  retries: { step: number; what: string; why: string }[];
+  overlays: { step: number; target: string; blocker: string; dismissed: string | null }[];
+  sameAnswersAsOtherDevice: boolean | null;
+}
+
+// The part of it kept with each device's result, for the "Results by device" table
+export interface RunDigest {
+  outcome: RunDiagnosticsLike["outcome"];
+  reason: string | null;
+  last_step: number;
+  last_step_url: string | null;
+  screenshot: string | null;
+  trace: string | null;
+  otp_number: string | null;
+  twilio_error: number | null;
+  retries: number;
+  retry_notes: string[];
+  blocker: string | null;
+  same_answers: boolean | null;
+}
+
+export function digestRun(report: WalkReport): RunDigest | null {
+  const d = report.diagnostics;
+  if (!d) return null;
+  return {
+    outcome: d.outcome,
+    reason: d.reason,
+    last_step: d.lastStep,
+    last_step_url: d.lastStepUrl,
+    // A run that didn't fail links its last step's picture
+    screenshot: d.failingScreenshot ?? report.steps?.[report.steps.length - 1]?.screenshot ?? null,
+    trace: d.trace,
+    otp_number: d.otpNumber,
+    twilio_error: d.twilioErrorCode,
+    retries: d.retries.length,
+    retry_notes: d.retries.slice(0, 6).map(r => `Step ${r.step}: ${r.what} - ${r.why}`),
+    blocker: d.overlays[d.overlays.length - 1]?.blocker ?? null,
+    same_answers: d.sameAnswersAsOtherDevice,
+  };
+}
+
+// Safe mode ended the run on purpose, just before the contact details were sent
+const SAFE_STOP = /^Stopped by safe mode/i;
+export const stoppedBySafeMode = (failure: string | null | undefined) => SAFE_STOP.test(failure ?? "");
+
+// A whole test that safe mode ended on every device: neither working nor failing
+export function onlySafeStops(f: { test_status: string | null; test_results: Partial<Record<string, { failure: string | null }>> | null }): boolean {
+  const results = Object.values(f.test_results ?? {});
+  return f.test_status === "error" && results.length > 0 && results.every(r => stoppedBySafeMode(r?.failure));
+}
+
+// Did this device reach the thank-you page?
+export type DeviceOutcome = "yes" | "flaky" | "no" | "not_submitted" | "stopped";
+export function deviceOutcome(r: { status: string; failure: string | null; run?: RunDigest | null }): DeviceOutcome {
+  if (r.status === "passed") return r.run?.outcome === "flaky" ? "flaky" : "yes";
+  if (stoppedBySafeMode(r.failure)) return "not_submitted";
+  if (/^Stopped by user|interrupted/i.test(r.failure ?? "")) return "stopped";
+  return "no";
 }
 
 // ---------------------------------------------------------------------------
@@ -222,12 +296,14 @@ export type FailureCategory =
   | "Max steps exceeded"
   | "Crashed"
   | "Blocked (other)"
+  | "Not submitted (safe mode)"
   | "Other failure";
 
 export function categorize(completed: boolean, failure: string | null): FailureCategory {
   if (completed || !failure) return "Passed";
   if (/\| Site code error:|^Funnel page not found|^Site (security certificate problem|not reachable|too slow)/i.test(failure)) return "Site broken";
-  if (/OTP (required|blocked)/i.test(failure)) return "OTP blocked";
+  if (stoppedBySafeMode(failure)) return "Not submitted (safe mode)";
+  if (/OTP (required|blocked|limit)/i.test(failure)) return "OTP blocked";
   if (/postcode|address/i.test(failure)) return "Postcode/address blocked";
   if (/AI planning failed/i.test(failure)) return "AI planning error";
   if (/Exceeded max steps/i.test(failure)) return "Max steps exceeded";
@@ -238,6 +314,7 @@ export function categorize(completed: boolean, failure: string | null): FailureC
 }
 
 export const CATEGORY_CLASS: Record<FailureCategory, string> = {
+  "Not submitted (safe mode)": "bg-muted text-muted-foreground",
   Passed: "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400",
   "Site request failing": "bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-400",
   "Site broken": "bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-400",
@@ -399,14 +476,29 @@ export function describeSiteRequestProblem(p: SiteRequestProblem): string {
 export type ProblemOwner = "website" | "tester" | "setup" | "unclear" | "stopped";
 
 export interface Explanation {
-  /** Who needs to act: the client's website, the tester itself, our setup, or nobody (stopped on purpose) */
+  /** The issue code (tester/src/issueCatalog.ts) */
+  code: IssueCode;
+  /** Whose side it is on: the client's website, the tester itself, our setup, or nobody (stopped on purpose) */
   owner: ProblemOwner;
-  /** One short line, e.g. "No addresses came up for the postcode" */
+  /** One short plain line from the catalog, e.g. "No addresses came up for the postcode" */
   title: string;
-  /** What happened, in plain words */
+  /** What happened this time, in plain words (the catalog's "why" when there are no details) */
   what: string;
-  /** What to do about it */
+  /** Why this happens, in one or two simple sentences */
+  why: string;
+  /** What to do, as numbered steps */
+  steps: string[];
+  /** The steps as one line ("1. ... 2. ...") */
   fix: string;
+  /** Who does it: you, Poornima, the client's website, or a tester bug */
+  who: IssueWho;
+  severity: IssueSeverity;
+  /** A state such as safe mode, not a problem */
+  notAnIssue: boolean;
+  /** What the tester saw this time (may be empty) */
+  detail: string;
+  /** For the known-issue memory: same code and same stable details = same fingerprint */
+  fingerprint: string;
 }
 
 export const OWNER_LABEL: Record<ProblemOwner, string> = {
@@ -419,217 +511,31 @@ export const OWNER_LABEL: Record<ProblemOwner, string> = {
 
 // Turns whatever a failed test left behind - the walker's failure text, a crash
 // message, and any error from the site's own server - into one clear explanation.
+// The texts come from the issue catalog (tester/src/issueCatalog.ts), the one place
+// that explains every issue; this only adds what the tester saw this time.
 export function explainFailure(failure: string | null | undefined, siteProblem?: string | null): Explanation | null {
-  const f = failure ?? "";
-  const site = siteProblem ?? "";
-  if (!f && !site) return null;
+  const classified = classifyFailure(failure, siteProblem);
+  if (!classified) return null;
+  return explainIssue(classified.code, classified.detail, classified.subject);
+}
 
-  // The site's firewall answered with its "are you human?" page instead of the site
-  // (seen on DDJ Heating: cPGuard, after a day of back-to-back tests)
-  if (/^Blocked by the site's firewall/.test(f)) {
-    const ip = f.match(/internet address \(([^)]+)\)/)?.[1];
-    return {
-      owner: "setup",
-      title: "The website's firewall blocked the tester",
-      what: `${f.replace(/^Blocked by the site's firewall:\s*/, "")} The form itself wasn't reached, so this says nothing about whether it works.`,
-      fix: `Ask whoever manages the site's hosting to whitelist ${ip ? `this computer's address ${ip}` : "this computer's internet address"} in its firewall (cPanel → cPGuard / Wordfence / Cloudflare), or wait - temporary blocks lift by themselves. The tester stays away from the site for 30 minutes so the block can lift.`,
-    };
-  }
-
-  // The quote went through but the site's results had no product for the answers
-  // given (seen on Nicholson Heating: "product not found" after the SMS code)
-  const noProduct = f.match(/No product for these answers: .*?said "(.+?)"/);
-  if (noProduct) {
-    const step = f.match(/step (\d+)/)?.[1];
-    return {
-      owner: "website",
-      title: "The site has no product for these answers",
-      what: `The quote form was sent${step ? `, but at step ${step}` : ", but"} the site's results said "${noProduct[1]}" - so a visitor who gives the same answers reaches a dead end with nothing to choose. The tester stopped there and didn't send any other form.`,
-      fix: "Open the steps above to see which answers were picked, then check the site's product list covers them (or that the results page offers a next step). Nothing to change in the tester.",
-    };
-  }
-
-  // 0a. The page stalled (stuck loading, nothing to click) right after the site
-  // showed its own error pop-up - that message is the reason, not the tester
-  const siteMessage = f.match(/\| Site message: "(.+)"$/)?.[1];
-  if (siteMessage && /Every action failed|Action execution failed|could not be found|loading screen|never finished loading|stuck|ran out of steps/i.test(f)) {
-    const step = f.match(/step (\d+)/)?.[1];
-    return {
-      owner: "website",
-      title: `The website showed an error: "${siteMessage}"`,
-      what: `${step ? `At step ${step}, the` : "The"} website itself showed the message "${siteMessage}" and then didn't load the next page, so the form couldn't go on.${site ? ` ${site}` : ""}`,
-      fix: "Try the form yourself. If you see the same message, the site (or the service its form runs on) is failing - send this message and the time to its developer.",
-    };
-  }
-
-  // 0b. The site itself is broken in a way the walker could pin down exactly. A
-  // request the site's server refused (below) comes first: seen on ACF Boiler, a
-  // harmless script error fired on every click while the real reason was the
-  // postcode lookup answering 403 to every search
-  const codeError = f.match(/\| Site code error: (.+)$/)?.[1];
-  if (codeError && !site) {
-    const step = f.match(/step (\d+)/)?.[1];
-    return {
-      owner: "website",
-      title: "The form's own code crashes, so it can't be submitted",
-      what: `${step ? `At step ${step}, the` : "The"} website's own JavaScript threw an error: "${codeError}". After that the page doesn't move on, so real visitors get stuck here too.`,
-      fix: "Send this error to the site's developer - it names the file and line that's broken. Nothing to change in the tester.",
-    };
-  }
-  if (/^Funnel page not found/i.test(f)) {
-    const url = f.match(/https?:\/\/\S+/)?.[0];
-    return {
-      owner: "website",
-      title: "The quote page doesn't exist (page not found)",
-      what: `${url ?? "The funnel page"} shows a "page not found" error instead of the quote form.${/site's own buttons link to it/.test(f) ? " The site's own Get a quote buttons point there, so visitors who click them land on a broken page." : ""}`,
-      fix: "Restore the quote page, or point the site's quote buttons at the right page. If this funnel moved for good, delete it here and click Find funnels.",
-    };
-  }
-  if (/^Site security certificate problem|net::ERR_CERT_/i.test(f)) {
-    return {
-      owner: "website",
-      title: /expired|ERR_CERT_DATE_INVALID/.test(f) ? "The site's SSL certificate has expired" : "The site's SSL certificate is invalid",
-      what: "Browsers show visitors a \"Your connection is not private\" warning instead of the website, so most people never reach the quote form.",
-      fix: "Renew the SSL certificate in the site's hosting (e.g. re-issue the free Let's Encrypt certificate), then run the test again.",
-    };
-  }
-  if (/^Site not reachable/i.test(f)) {
-    return { owner: "website", title: "The website can't be reached", what: f.replace(/^Site not reachable:\s*/, ""), fix: "Check the domain and hosting are working (Check page), then run the test again." };
-  }
-  if (/^Site too slow/i.test(f)) {
-    return { owner: "website", title: "The website is too slow to load", what: "The homepage didn't finish loading within 60 seconds, even on a second try.", fix: "Check the site's hosting and caching - visitors leave long before a minute. Run the test again once it loads quickly." };
-  }
-
-  // 1. The site's own server failed - the most common real cause, so check first
-  if (/session has expired|security token is out of date/i.test(site)) {
-    return {
-      owner: "website",
-      title: "The site's address lookup is rejecting every search",
-      what: `When a postcode is searched, the website's own server refuses it (error 403${/session has expired/i.test(site) ? ', "Your session has expired"' : ', answer "-1"'}), so no addresses appear and nobody - tester or customer - can get past the postcode step. This usually means the quote page is served from a cache holding an expired security code.`,
-      fix: "In the site's WordPress: LiteSpeed Cache → Toolbox → Purge All. To stop it coming back, exclude the quote page (and its postcode lookup script) from page caching, or keep the page cache under 12 hours.",
-    };
-  }
-  if (/SQL syntax|SQLSTATE|mysql/i.test(site)) {
-    return {
-      owner: "website",
-      title: "The quote form crashes when saving this address",
-      what: "The website's own save step failed with a database error because the address contains an apostrophe (e.g. \"King's Road\"). Real customers at addresses like that can't get a quote either, and building database queries from raw text is a security hole (SQL injection).",
-      fix: "The site's developer should change the form's save code to use parameterised queries ($wpdb->insert / $wpdb->prepare). The tester now picks plain addresses, so re-running will usually pass, but the bug is still there for customers.",
-    };
-  }
-  if (site) {
-    return {
-      owner: "website",
-      title: "The website's server returned an error",
-      what: site,
-      fix: "Pass this to the site's developer - the request named above is failing on the site itself. The full list of requests is under \"API calls\" in the report.",
-    };
-  }
-
-  // 2. Stopped or interrupted on purpose / by the environment
-  if (/^Stopped by user/i.test(f)) {
-    return { owner: "stopped", title: "You stopped this test", what: "The test was stopped with the Stop button before it finished.", fix: "Click Run test to test it again." };
-  }
-  if (/interrupted \(the funnel tester restarted\)/i.test(f)) {
-    return { owner: "tester", title: "The funnel tester restarted during the test", what: "The tester program was restarted while this test was running, so its progress was lost.", fix: "Click Run test to run it again." };
-  }
-  if (/browser has been closed|Target page, context or browser/i.test(f)) {
-    return {
-      owner: "tester",
-      title: "The test's browser window was closed",
-      what: "The Chrome window the tester was using was closed (or crashed) in the middle of the test.",
-      fix: "Run it again and leave the Chrome windows that pop up alone until the test finishes. To stop them appearing at all, set WBT_HEADLESS=true in the funnel tester's .env.local.",
-    };
-  }
-  if (/net::ERR_|ERR_ABORTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION/i.test(f)) {
-    return { owner: "website", title: "The page couldn't be opened", what: "The browser couldn't load the page (network error, or the site didn't respond).", fix: "Check the site is up (Check page), then run the test again." };
-  }
-  if (/^Skipped: page is down/i.test(f)) {
-    return { owner: "website", title: "The page is down", what: f.replace(/^Skipped: page is down \(?/, "The page didn't load: ").replace(/\)$/, ""), fix: "Fix or restore the page; the funnel test runs again automatically once it loads." };
-  }
-  if (/Walk crashed|Test crashed|Check crashed|Check did not finish/i.test(f)) {
-    return {
-      owner: "tester",
-      title: /Check/i.test(f) ? "The UI check didn't finish" : "The tester crashed during the test",
-      what: f.replace(/^(Walk|Check) crashed:\s*(Error:\s*)?/, "").split("\n")[0],
-      fix: "Run it again. If it keeps happening on this site, send the report to whoever maintains the funnel tester.",
-    };
-  }
-
-  // 3. Where the walk itself got stuck
-  if (/Navigated off the original site/i.test(f)) {
-    const to = f.match(/to (https?:\/\/[^\s)]+)/)?.[1];
-    return { owner: "website", title: "The funnel sends visitors to a different website", what: `Part-way through, the funnel moved to another domain${to ? ` (${to})` : ""}. The tester stops there for safety.`, fix: "If that's intended (e.g. an external booking system), this funnel can't be tested end to end. Otherwise fix the link on the site." };
-  }
-  if (/OTP blocked .*Twilio/i.test(f)) {
-    return { owner: "setup", title: "Twilio blocked the SMS verification code", what: "The site sent a verification code, but Twilio filtered it out (Error 30038) before it reached the tester.", fix: "Ask Twilio Support to lift the content filter on the test numbers. Nothing to change on the website." };
-  }
-  if (/OTP required .*no code arrived|OTP code .* received but|Failed to submit OTP/i.test(f)) {
-    const detail = f.match(/no code arrived: (.+)$/)?.[1];
-    if (/Twilio is not configured/i.test(f)) {
-      return { owner: "setup", title: "The tester can't receive SMS codes", what: "This funnel asks for an SMS verification code, but Twilio isn't set up in the funnel tester.", fix: "Add the Twilio account details and phone numbers to the funnel tester's .env.local." };
-    }
-    return {
-      owner: /send-code request reported success/i.test(f) ? "unclear" : "website",
-      title: "The SMS verification code never arrived",
-      what: detail ? `${detail.charAt(0).toUpperCase()}${detail.slice(1)}` : "The funnel asked for a phone verification code, but no SMS reached the test number in time - the site may not have sent it, or rate-limited it.",
-      fix: /send-code request reported success/i.test(f)
-        ? "The site says it sent the code, so check the site's SMS provider logs for that number, and the Twilio logs for anything received or filtered."
-        : "Check the site's SMS/OTP provider is working and isn't blocking repeated requests from the test numbers.",
-    };
-  }
-  if (/AI planning failed.*(SyntaxError|JSON)/i.test(f)) {
-    return { owner: "tester", title: "The AI's reply was cut off", what: "The AI answered with an overlong reply that got cut off, so the tester couldn't read it. Nothing to do with the website.", fix: "Run it again - the tester now asks again for a shorter reply when this happens." };
-  }
-  if (/AI planning failed/i.test(f)) {
-    return { owner: "setup", title: "The AI couldn't decide what to do", what: "The call to the AI model failed (often an OpenAI key, quota or outage problem).", fix: "Check OPENAI_API_KEY and its usage limits in the funnel tester's settings, then run again." };
-  }
-  if (/Exceeded max steps/i.test(f)) {
-    const max = f.match(/Exceeded max steps \((\d+)\)/)?.[1] ?? "its";
-    return { owner: "tester", title: "The test ran out of steps", what: `The tester used all ${max} steps without reaching a thank-you or results page - usually because it went round in circles on one step.`, fix: "Open the full report and look at the last few steps to see where it repeated itself. If a step genuinely can't progress, that's a problem on the site." };
-  }
-  if (/Every action failed|could not be found on the page/i.test(f)) {
-    const step = f.match(/step (\d+)/)?.[1];
-    return { owner: "tester", title: "The tester couldn't find the buttons or fields it needed", what: `${step ? `At step ${step}, the` : "The"} fields or buttons the tester tried to use weren't on the page (the page changed, or they're hidden).`, fix: "Run it again. If it fails at the same step every time, check that step in the full report - the form may be broken there." };
-  }
-  // Only when the address search itself failed - not whenever "address" comes up
-  // (seen: the AI typing addresses into a checkout form, which said nothing about
-  // the postcode lookup but was reported as "No addresses came up")
-  if (
-    /^Blocked/i.test(f) &&
-    /populated address|failed to produce .{0,40}address|address (dropdown|list) (never|didn'?t|did not|wasn'?t|was not)|no address(es)? (came up|appeared|were found|found|in the list)|address (lookup|search) (failed|returned nothing|is broken)|postcode (search|lookup) (failed|returned nothing|didn'?t)/i.test(f) &&
-    !/checkout|payment|stripe|installation date|card details/i.test(f)
-  ) {
-    return { owner: "website", title: "No addresses came up for the postcode", what: "The tester searched two valid postcodes (SW1A 1AA and EC1A 1BB), but the address list never appeared, so it couldn't continue.", fix: "Try a postcode search on the site yourself. If no addresses appear, the site's address lookup is broken (check its API key or cache)." };
-  }
-  // The site took the form (its server answered) but the page never moved on - seen
-  // on Cambridge Solar: hung on "Loading..." when its SMS step refused the number
-  if (/^Sent but stuck at step/i.test(f)) {
-    const step = f.match(/step (\d+)/)?.[1];
-    const answer = f.match(/the site answered \((.+?)\), but/)?.[1];
-    const errors = f.match(/site errors after sending: ([\d, ]+)/)?.[1];
-    return {
-      owner: "website",
-      title: "The form was sent, but the page never moved on",
-      what: `${step ? `At step ${step} the` : "The"} details were sent and the site took them${answer ? ` (${answer})` : ""}, but it never went on to the next page${errors ? ` - its server refused requests after that (${errors})` : ""}. The form wasn't sent again, so no extra leads.`,
-      fix: "Usually the next step after the save failed - often the SMS code (the site can refuse a second code to the same number within a few minutes). Check the site's SMS / verification service for that time, then run the test again.",
-    };
-  }
-  if (/checkbox|terms|submi(t|ssion)/i.test(f) && /^Blocked/i.test(f)) {
-    const step = f.match(/step (\d+)/)?.[1];
-    return { owner: "website", title: "The form wouldn't submit", what: `${step ? `At step ${step} the` : "The"} details were filled in and Submit was clicked, but the page didn't move on.`, fix: "Open the full report and look at that step's screenshot for an error message. Also check \"API calls\" for a failing request - that's usually the real cause." };
-  }
-  if (/^Blocked at step/i.test(f)) {
-    const step = f.match(/step (\d+)/)?.[1];
-    return {
-      owner: "unclear",
-      title: `The test got stuck${step ? ` at step ${step}` : ""}`,
-      what: `The tester couldn't get past this step and gave up. It said: "${f.replace(/^Blocked at step \d+:\s*/, "")}"`,
-      fix: "Open the full report, look at that step's screenshot, and try the same step on the site yourself. If it works for you, it was the tester - run it again; if not, the site needs fixing.",
-    };
-  }
-
-  return { owner: "tester", title: "The test didn't finish", what: f, fix: "Open the full report for the step-by-step details." };
+/** An issue code (with this time's details) explained from the catalog. */
+export function explainIssue(code: string, detail = "", subject = ""): Explanation {
+  const c = catalogEntry(code);
+  return {
+    code: c.code,
+    owner: c.area,
+    title: c.title,
+    what: detail || c.why,
+    why: c.why,
+    steps: c.steps,
+    fix: c.steps.map((s, i) => `${i + 1}. ${s}`).join(" "),
+    who: c.who,
+    severity: c.severity,
+    notAnIssue: !!c.notAnIssue,
+    detail,
+    fingerprint: issueFingerprint(c.code, subject),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -637,8 +543,12 @@ export function explainFailure(failure: string | null | undefined, siteProblem?:
 // ---------------------------------------------------------------------------
 
 /** ok / failed, "none" = not part of this funnel (no SMS step, no results buttons),
- * "pending" = not reached, "unknown" = a test from before this was recorded */
-export type StageState = "ok" | "failed" | "none" | "pending" | "unknown";
+ * "pending" = not reached, "safe" = not reached because safe mode stopped the test before
+ * it submitted (on purpose, not a fault), "unknown" = a test from before this was recorded */
+export type StageState = "ok" | "failed" | "none" | "pending" | "safe" | "unknown";
+
+/** The words shown for a stage safe mode stopped before */
+export const SAFE_STOP_WORDS = "Stopped before submit (safe mode)";
 export type StageKey = "form" | "otp" | "results" | "buttons";
 export type FunnelStages = Record<StageKey, StageState>;
 
@@ -670,9 +580,13 @@ export function deriveStages(result: {
 }): FunnelStages {
   const completed = result.status === "passed";
   const failure = result.failure ?? "";
-  const stopped = /^Stopped by user|interrupted/i.test(failure);
+  const stopped = /^Stopped by (user|safe mode)|interrupted/i.test(failure);
   const otpSeen = result.otp_seen ?? null;
   const otpFailed = !completed && !stopped && OTP_FAILURE.test(failure);
+  // Safe mode filled the form and stopped on purpose right before sending it
+  if (SAFE_STOP.test(failure)) {
+    return { form: "ok", otp: otpSeen === false ? "none" : "safe", results: "safe", buttons: "safe" };
+  }
 
   const form: StageState = completed || otpFailed || (otpSeen && !stopped) ? "ok" : stopped ? "pending" : "failed";
   const otp: StageState = otpFailed
@@ -712,6 +626,7 @@ export function combineStages(list: FunnelStages[]): FunnelStages | null {
     if (states.includes("failed")) return "failed";
     if (states.every(s => s === "ok")) return "ok";
     if (states.includes("pending")) return "pending";
+    if (states.includes("safe")) return "safe";
     if (states.every(s => s === "none")) return "none";
     if (states.includes("ok") && states.every(s => s === "ok" || s === "none")) return "ok";
     return "unknown";
@@ -871,9 +786,12 @@ export function deriveProgress(messages: string[]): RunProgress {
     } else if (/OTP verification screen detected|polling Twilio for OTP/.test(m)) {
       phase = "Waiting for SMS code";
       detail = step ? `Step ${step}` : "";
-    } else if ((match = m.match(/^OTP code received: (\d+)/))) {
+    } else if (/^Waiting for OTP capacity/.test(m)) {
+      phase = "Waiting for OTP capacity";
+      detail = "Every test number is at its limit";
+    } else if (/^OTP code received/.test(m)) {
       phase = "SMS code received";
-      detail = `Code ${match[1]}`;
+      detail = step ? `Step ${step}` : "";
     } else if (/ - COMPLETE$/.test(m)) {
       phase = "Form submitted";
       detail = `${step} steps`;
@@ -904,7 +822,7 @@ export function classifyMessage(m: string): LogKind {
   if (/FAILED|ABORT|CRASHED/.test(m)) return "error";
   if (/\bCOMPLETE\b/.test(m)) return "complete";
   if (/OTP|Twilio/i.test(m)) return "otp";
-  if (/WARNING|blocked|had to bypass|had to be forced|skipped/.test(m)) return "warning";
+  if (/WARNING|RETRY|was covered by|safe mode|blocked|had to bypass|had to be forced|skipped/.test(m)) return "warning";
   return "info";
 }
 

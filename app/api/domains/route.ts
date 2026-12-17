@@ -52,7 +52,7 @@ export async function GET(request: NextRequest) {
   } catch (error: any) {
     console.error("Error fetching domains:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Domains · Save domain") },
       { status: 500 }
     );
   }

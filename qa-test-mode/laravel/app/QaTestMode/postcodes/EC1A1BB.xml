@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Saved answer for the QA postcode stub. Same shape as the 3xsoftware "bypostcode" reply.
+     Replace with a real saved reply from staging if the shape ever changes. -->
+<SearchResult>
+  <Summaries>
+    <Summary>
+      <Id>QA-EC1A1BB-1</Id>
+      <StreetAddress>1 St Martin's Le Grand</StreetAddress>
+      <Place>London</Place>
+    </Summary>
+    <Summary>
+      <Id>QA-EC1A1BB-2</Id>
+      <StreetAddress>2 St Martin's Le Grand</StreetAddress>
+      <Place>London</Place>
+    </Summary>
+  </Summaries>
+</SearchResult>

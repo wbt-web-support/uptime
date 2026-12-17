@@ -133,6 +133,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ message: "No reachable funnel to test this run", skipped_down: skipped });
   } catch (error: any) {
     console.error("[cron/funnels] error:", error);
-    return NextResponse.json({ error: apiErrorMessage(error) }, { status: 500 });
+    return NextResponse.json({ error: apiErrorMessage(error, "Scheduled · Funnel tests") }, { status: 500 });
   }
 }

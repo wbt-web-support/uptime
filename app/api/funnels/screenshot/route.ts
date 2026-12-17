@@ -33,7 +33,7 @@ export async function GET(request: NextRequest) {
   } catch (error: any) {
     console.error("Funnel screenshot error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Funnel Test · Screenshot") },
       { status: 500 }
     );
   }

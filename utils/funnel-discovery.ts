@@ -21,7 +21,7 @@ const SERVICE_NAMES: [RegExp, string][] = [
   [/(^|[-/])ac-|air-?con|cooling/, "Air Conditioning"],
   [/battery|batteries/, "Battery Storage"],
   [/solar/, "Solar"],
-  [/ev-?charg/, "EV Charger"],
+  [/ev-?charg|(^|[-/])ev-/, "EV Charger"],
   [/bathroom/, "Bathroom"],
   [/plumbing/, "Plumbing"],
   [/damp/, "Damp"],
@@ -213,6 +213,19 @@ export async function discoverAndAddFunnels(
           if (updateError) throw updateError;
           listed.name = name;
           unmarkedChoosers.push(name);
+        }
+      }
+
+      // Listed earlier as plain "Quote" when the address does name its service
+      // (e.g. /ev-quote): give it the service name
+      for (const url of site.funnels) {
+        const listed = byUrl.get(normalizeFunnelUrl(url));
+        const better = serviceName(new URL(url).pathname);
+        if (listed?.id && better !== "Quote" && / - Quote$/.test(listed.name)) {
+          const name = listed.name.replace(/ - Quote$/, ` - ${better}`);
+          const { error: updateError } = await supabase.from("funnels").update({ name }).eq("id", listed.id);
+          if (updateError) throw updateError;
+          listed.name = name;
         }
       }
 

@@ -13,7 +13,11 @@ import {
   gtmMissing,
   STAGES,
   type FunnelStages,
+  deviceOutcome,
   isWaitingForOtp,
+  onlySafeStops,
+  SAFE_STOP_WORDS,
+  type RunDigest,
   LOG_STYLE,
   OWNER_LABEL,
   type Explanation,
@@ -22,6 +26,11 @@ import {
 import { createClient } from "@/utils/supabase/client";
 import { apiErrorMessage } from "@/utils/api-error";
 import { FunnelStageMarks, StageCell } from "@/components/FunnelStageMarks";
+import { DeviceReport } from "@/components/funnel-test/DeviceReport";
+import { DeviceSelector, type DeviceChoice } from "@/components/funnel-test/DeviceSelector";
+import { OtpPoolPanel } from "@/components/funnel-test/OtpPoolPanel";
+import { useKnownIssues } from "@/utils/known-issues";
+import { deviceFailing, deviceIssues, deviceKnownOnly, type DeviceResultLike, type SiteIssue } from "@/utils/site-issues";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,6 +54,7 @@ import {
   RefreshCw,
   Search,
   Smartphone,
+  ListChecks,
   Square,
   Trash2,
   X,
@@ -77,6 +87,7 @@ interface Funnel {
     results_buttons?: { ok: number; total: number; failed: string[]; payment: string; payment_note?: string | null; list?: { label: string; ok: boolean; note: string }[] } | null;
     otp_seen?: boolean;
     gtm_found?: boolean | null;
+    run?: RunDigest | null;
   }> | null;
   // UI check: quote buttons + visual problems, no forms submitted
   ui_status: "running" | "ok" | "issues" | "error" | null;
@@ -163,10 +174,9 @@ function testDurationMs(f: { test_started_at: string | null; test_finished_at: s
 }
 
 type Device = "mobile" | "desktop";
-type DeviceChoice = Device | "both";
 
 const DEVICES_FOR_CHOICE: Record<DeviceChoice, Device[]> = {
-  both: ["desktop", "mobile"],
+  both: ["mobile", "desktop"],
   desktop: ["desktop"],
   mobile: ["mobile"],
 };
@@ -176,6 +186,7 @@ interface LiveRun {
   status: "queued" | "running" | "completed" | "failed";
   messages: string[];
   latestScreenshot?: string;
+  waitingForOtpCapacity?: boolean;
 }
 type DeviceResult = NonNullable<Funnel["test_results"]>[Device];
 
@@ -194,7 +205,16 @@ function deviceResult(funnel: Funnel, device: Device): DeviceResult | undefined 
 
 const RESULT_LABEL = { passed: "Passed", failed: "Failed", error: "Error" } as const;
 
-function resultColor(status: DeviceResult["status"]) {
+// "Flaky" (passed after a retry) and "Not submitted" (safe mode) have their own label
+function resultLabel(result: DeviceResult) {
+  const outcome = deviceOutcome(result);
+  return outcome === "flaky" ? "Flaky" : outcome === "not_submitted" ? "Not submitted" : RESULT_LABEL[result.status];
+}
+
+function resultColor(status: DeviceResult["status"], result?: DeviceResult) {
+  const outcome = result && deviceOutcome(result);
+  if (outcome === "flaky") return "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300";
+  if (outcome === "not_submitted") return "bg-muted text-foreground";
   return status === "passed"
     ? "bg-green-100 text-green-700 dark:bg-green-950 dark:text-green-400"
     : "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400";
@@ -202,7 +222,7 @@ function resultColor(status: DeviceResult["status"]) {
 
 // Same pill as the Speed Test page, with a pass/fail result instead of a score
 // A round status mark: green tick, red cross, blue spinner, or grey dash
-function StateIcon({ state, size = "sm" }: { state: "running" | "passed" | "failed" | "partial" | "untested"; size?: "sm" | "lg" }) {
+function StateIcon({ state, size = "sm" }: { state: "running" | "passed" | "failed" | "partial" | "untested" | "known"; size?: "sm" | "lg" }) {
   const box = size === "lg" ? "h-8 w-8" : "h-6 w-6";
   const icon = size === "lg" ? "h-4 w-4" : "h-3.5 w-3.5";
   if (state === "running") {
@@ -338,7 +358,7 @@ const STEP_ICON: Record<StepState, ReactNode> = {
 };
 
 // The test, in the order it runs: the landing page's quote buttons on desktop and
-// mobile, then the quote form on desktop, then on mobile - each ticked off as it ends
+// mobile, then the quote form on mobile, then on desktop - each ticked off as it ends
 function StepChecklist({ funnel, live }: { funnel: Funnel; live?: Partial<Record<Device, LiveRun>> }) {
   const ui = funnel.ui_results;
   const uiState: StepState =
@@ -365,7 +385,7 @@ function StepChecklist({ funnel, live }: { funnel: Funnel; live?: Partial<Record
       const run = live?.[device];
       if (live && !run) return { state: "skipped", detail: "Not part of this test" };
       if (!run || run.status === "queued") {
-        return { state: "pending", detail: device === "mobile" ? "Starts after desktop" : "Waiting for the landing page check" };
+        return { state: "pending", detail: device === "desktop" && live?.mobile ? "Starts after mobile" : "Waiting to start" };
       }
       if (run.status === "running") {
         const { phase, detail } = deriveProgress(run.messages);
@@ -377,13 +397,14 @@ function StepChecklist({ funnel, live }: { funnel: Funnel; live?: Partial<Record
     if (!r) return { state: "pending", detail: "Not tested yet" };
     if (r.status === "passed") return { state: "passed", detail: `Form submitted${r.steps ? ` in ${r.steps} steps` : ""}` };
     const e = explainFailure(r.failure, (r as { site_problem?: string | null }).site_problem);
+    if (deviceOutcome(r) === "not_submitted") return { state: "skipped", detail: SAFE_STOP_WORDS };
     return { state: "failed", detail: e ? e.title : "Didn't submit" };
   };
 
   const steps: { title: string; state: StepState; detail: string }[] = [
     { title: "Landing page - \"Get a quote\" buttons (desktop + mobile)", state: uiState, detail: uiDetail },
-    { title: "Quote form - Desktop", ...formStep("desktop") },
     { title: "Quote form - Mobile", ...formStep("mobile") },
+    { title: "Quote form - Desktop", ...formStep("desktop") },
   ];
 
   return (
@@ -406,6 +427,13 @@ function StepChecklist({ funnel, live }: { funnel: Funnel; live?: Partial<Record
 function LiveStatusBadge({ run }: { run: LiveRun }) {
   const base = "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold";
   if (run.status === "queued") return <span className={`${base} bg-muted text-muted-foreground`}>Queued</span>;
+  if (run.status === "running" && run.waitingForOtpCapacity) {
+    return (
+      <span className={`${base} bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300`}>
+        <Clock className="h-3 w-3" /> Waiting for OTP capacity
+      </span>
+    );
+  }
   if (run.status === "running") {
     return isWaitingForOtp(run.messages) ? (
       <span className={`${base} bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-400`}>
@@ -488,8 +516,8 @@ function DeviceDetail({ result, ui, title, icon: Icon, testing, live, uiRunning,
         {testing ? (
           live && <span className="ml-auto"><LiveStatusBadge run={live} /></span>
         ) : result && (
-          <span className={`ml-auto rounded-full px-2.5 py-0.5 text-xs font-semibold ${resultColor(result.status)}`}>
-            {RESULT_LABEL[result.status]}
+          <span className={`ml-auto rounded-full px-2.5 py-0.5 text-xs font-semibold ${resultColor(result.status, result)}`}>
+            {resultLabel(result)}
           </span>
         )}
       </div>
@@ -630,6 +658,8 @@ function UiPill({ funnel }: { funnel: Funnel }) {
 export default function FunnelTestPage() {
   const supabase = useMemo(() => createClient(), []);
   const [funnels, setFunnels] = useState<Funnel[]>([]);
+  // Known issues (Mark as known on a website page): they don't make a funnel "failing"
+  const knownApi = useKnownIssues(null);
   const [domains, setDomains] = useState<DomainOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -670,18 +700,15 @@ export default function FunnelTestPage() {
     setDeviceChoiceState(choice);
     try { localStorage.setItem("funnel-test-devices", choice); } catch {}
   };
-  // The list shows desktop and mobile results together (tests always run on both)
-  const resultView: DeviceChoice = "both";
-  // The device picker is hidden for now, so tests always run on both - a choice
-  // saved earlier must not silently narrow them
-  const SHOW_DEVICE_CHOICE = false;
+  // Whether tests may send real leads, as the tester reports it. null = not known yet
+  const [liveSubmit, setLiveSubmit] = useState<boolean | null>(null);
+  // The list shows desktop and mobile results together
+  const resultView = "both" as DeviceChoice;
   useEffect(() => {
-    if (!SHOW_DEVICE_CHOICE) return;
     try {
       const saved = localStorage.getItem("funnel-test-devices");
       if (saved === "both" || saved === "desktop" || saved === "mobile") setDeviceChoiceState(saved);
     } catch {}
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [uiMessages, setUiMessages] = useState<Record<string, string>>({});
   const [uiAllProgress, setUiAllProgress] = useState<{ done: number; total: number; current: string } | null>(null);
@@ -1013,25 +1040,22 @@ export default function FunnelTestPage() {
   // Run one funnel strictly one thing at a time, never two browsers at once:
   //   1. homepage - count every "Get a quote" button and check each one works
   //      (no forms submitted; skipped when this site was just checked)
-  //   2. desktop - walk the funnel and submit; it finishes as soon as it's submitted
-  //   3. mobile - the same
+  //   2. the quote form on the device(s) chosen at the top: mobile, then desktop
+  //      with the same answers (nothing is sent while the tester is in safe mode)
   // Resolves to the funnel once done, or null if it couldn't start.
   const runTest = async (funnel: Funnel, withUiCheck = true, ignoreCooldown = false): Promise<Funnel | null> => {
     stoppedIdsRef.current.delete(funnel.id);
     const stopped = () => stoppedIdsRef.current.has(funnel.id) || stopTestAllRef.current;
 
-    if (withUiCheck && funnel.test_status !== "running") {
-      setTestMessages(prev => ({ ...prev, [funnel.id]: "Checking the homepage's quote buttons first..." }));
-      await runUiCheck(funnel);
-      if (stopped()) return null;
-    }
-
+    if (stopped()) return null;
     if (funnel.test_status !== "running") {
       try {
+        // The server runs the whole test (the homepage check first, then the quote form)
+        // and saves the result even if this page is closed; the page only follows along
         const res = await fetch("/api/funnels/test", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ funnelId: funnel.id, viewports: DEVICES_FOR_CHOICE[deviceChoice], withUiCheck: false, ignoreCooldown }),
+          body: JSON.stringify({ funnelId: funnel.id, viewports: DEVICES_FOR_CHOICE[deviceChoice], landingCheck: withUiCheck, withUiCheck: false, ignoreCooldown }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -1047,7 +1071,7 @@ export default function FunnelTestPage() {
           test_started_at: data.started_at,
           test_finished_at: null,
         });
-        setTestMessages(prev => ({ ...prev, [funnel.id]: "Starting..." }));
+        setTestMessages(prev => ({ ...prev, [funnel.id]: withUiCheck ? "Checking the homepage's quote buttons first..." : "Starting..." }));
       } catch (err: any) {
         setError(apiErrorMessage(err));
         // No test number can get SMS codes now (Twilio block / daily limit): end a
@@ -1149,9 +1173,13 @@ export default function FunnelTestPage() {
   };
 
   const leadCount = DEVICES_FOR_CHOICE[deviceChoice].length;
-  const deviceText = deviceChoice === "both" ? "on desktop and then mobile" : `on ${deviceChoice}`;
-  const REAL_LEAD_WARNING =
-    `1. Homepage: counts every "Get a quote" button and checks each one works (nothing submitted).\n` +
+  const deviceText = deviceChoice === "both" ? "on mobile and then desktop" : `on ${deviceChoice}`;
+  const REAL_LEAD_WARNING = liveSubmit === false
+    ? `SAFE MODE: no leads are sent.\n` +
+      `1. Homepage: counts every "Get a quote" button and checks each one works (nothing submitted).\n` +
+      `2. Then the quote form is tested ${deviceText}, up to its contact details. They are filled in but not sent.\n` +
+      `One thing runs at a time.`
+    : `1. Homepage: counts every "Get a quote" button and checks each one works (nothing submitted).\n` +
     `2. Then the funnel is filled in and submitted for real ${deviceText} - ` +
     `${leadCount} real lead${leadCount === 1 ? "" : "s"} per funnel on the client's site.\n` +
     `3. After submitting, any results-page buttons the site has (Save quote, Book, Checkout...) are clicked and their follow-up forms completed - this can create extra leads; checkout uses Stripe's test card. A results page without them is skipped.\n` +
@@ -1381,6 +1409,8 @@ export default function FunnelTestPage() {
               <div className="truncate text-sm font-medium">{serviceLabel(funnel)}</div>
               {reason ? (
                 <div className="truncate text-xs text-red-600 dark:text-red-400">{reason}</div>
+              ) : funnelState(funnel) === "known" ? (
+                <div className="truncate text-xs text-muted-foreground">Known issue · quiet (see the website page)</div>
               ) : (
                 <div className="truncate text-xs text-muted-foreground">{funnel.url}</div>
               )}
@@ -1485,9 +1515,11 @@ export default function FunnelTestPage() {
                   </span>
                   {funnel.last_checked_at && ` · ${formatTimeAgo(funnel.last_checked_at)}`}
                 </span>
-                {lastTested && (
+                {isTesting ? (
+                  <span>Last test: <span className="text-blue-700 dark:text-blue-400">Running...</span></span>
+                ) : lastTested ? (
                   <span>Last test: <span className="text-foreground">{new Date(lastTested).toLocaleString()}</span></span>
-                )}
+                ) : null}
                 <div className="ml-auto flex items-center gap-2">
                   <Button
                     size="sm"
@@ -1597,19 +1629,28 @@ export default function FunnelTestPage() {
   // The devices whose results the list is showing
   const viewDevices: Device[] = resultView === "both" ? ["desktop", "mobile"] : [resultView];
 
-  type FunnelState = "running" | "passed" | "failed" | "untested";
+  // "known": it would be failing, but every problem is marked as known (quiet, grey)
+  type FunnelState = "running" | "passed" | "failed" | "untested" | "known";
   const funnelState = (f: Funnel): FunnelState => {
+    const state = rawFunnelState(f);
+    if (state !== "failed") return state;
+    const isKnown = (i: SiteIssue) => !!knownApi.find(hostOf(f), i);
+    const perDevice = viewDevices.map(d => deviceIssues(deviceResult(f, d) as DeviceResultLike | undefined, d));
+    return !perDevice.some(list => deviceFailing(list, isKnown)) && perDevice.some(list => deviceKnownOnly(list, isKnown)) ? "known" : state;
+  };
+  const rawFunnelState = (f: Funnel): FunnelState => {
     if (f.test_status === "running" || f.ui_status === "running") return "running";
     const base: FunnelState =
       resultView === "both"
         ? f.test_status === "passed"
           ? "passed"
-          : f.test_status === "failed" || f.test_status === "error"
+          : (f.test_status === "failed" || f.test_status === "error") && !onlySafeStops(f)
             ? "failed"
             : "untested"
         : (() => {
             const r = deviceResult(f, resultView);
-            return !r ? "untested" : r.status === "passed" ? "passed" : "failed";
+            // Safe mode stopping before the submit is not a failure
+            return !r ? "untested" : r.status === "passed" ? "passed" : deviceOutcome(r) === "not_submitted" ? "untested" : "failed";
           })();
     // "Working" only when every stage worked - a submitted form whose thank-you
     // page buttons (Save quote, Checkout) failed isn't working
@@ -1654,7 +1695,7 @@ export default function FunnelTestPage() {
     const toTest = testableFunnels(g.funnels);
     const states = toTest.map(funnelState);
     const running = g.funnels.find(f => funnelState(f) === "running");
-    const passed = states.filter(s => s === "passed").length;
+    const passed = states.filter(s => s === "passed" || s === "known").length;
     const failed = states.filter(s => s === "failed").length;
     const untested = states.filter(s => s === "untested").length;
     const state: SiteState = running
@@ -1736,7 +1777,8 @@ export default function FunnelTestPage() {
     if (!window.confirm(
       `Delete ${g.label} from funnel testing?\n\n` +
       `This removes its ${all.length} funnel${all.length === 1 ? "" : "s"} (${all.map(serviceLabel).join(", ")}) and their saved test reports. ` +
-      `The domain stays in uptime monitoring.`
+      `The domain stays in uptime monitoring.` +
+      `\n\nThis cannot be undone.`
     )) return;
 
     const ids = all.map(f => f.id);
@@ -1761,6 +1803,8 @@ export default function FunnelTestPage() {
     // Every funnel this website could have tested, including ones switched off
     const allFunnels = candidateFunnels(g.funnels);
     const switchedOff = allFunnels.length - total;
+    // "Not tested" funnels that were in fact tested, and stopped by safe mode before the submit
+    const safeStopped = toTest.filter(f => funnelState(f) === "untested" && onlySafeStops(f)).length;
     const status =
       total === 0 && allFunnels.length > 0
         ? { text: "All funnels switched off", cls: "bg-gray-100 text-gray-800 dark:bg-muted dark:text-muted-foreground" }
@@ -1771,8 +1815,11 @@ export default function FunnelTestPage() {
           : state === "passed"
             ? { text: total === 1 ? "Working" : `All ${total} working`, cls: "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300" }
             : state === "partial"
-              ? { text: `${untested} not tested yet`, cls: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300" }
-              : { text: "Not tested yet", cls: "bg-gray-100 text-gray-800 dark:bg-muted dark:text-muted-foreground" };
+              ? {
+                  text: safeStopped === untested ? `${untested} stopped before submit (safe mode)` : `${untested} not tested yet`,
+                  cls: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300",
+                }
+              : { text: total > 0 && safeStopped === total ? SAFE_STOP_WORDS : "Not tested yet", cls: "bg-gray-100 text-gray-800 dark:bg-muted dark:text-muted-foreground" };
     // The first failing funnel and why, so the row says what's wrong without opening it
     const firstFailing = toTest.find(f => funnelState(f) === "failed");
     const reason = firstFailing ? failureReason(firstFailing) : null;
@@ -1837,7 +1884,13 @@ export default function FunnelTestPage() {
           </td>
         ))}
         <td className="px-4 py-3.5">
-          {lastTested ? (
+          {running ? (
+            // A test is going on right now: never "Never" while the first test runs
+            <div className="flex items-center gap-2 text-blue-700 dark:text-blue-400">
+              <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+              <span className="whitespace-nowrap">Running...</span>
+            </div>
+          ) : lastTested ? (
             <div className="flex items-start gap-2">
               <Clock className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
               <div>
@@ -1914,6 +1967,18 @@ export default function FunnelTestPage() {
           <Link href={reportHref} className="btn-outline inline-flex h-8 items-center whitespace-nowrap py-0 text-xs">
             See Details
           </Link>
+          {/* Asks first; removes the website's funnels and their saved reports from funnel testing */}
+          <Button
+            size="icon"
+            variant="outline"
+            className="h-8 w-8 text-red-600 hover:text-red-700 dark:text-red-400"
+            disabled={state === "running"}
+            onClick={() => deleteSite(g)}
+            title={state === "running" ? "Stop the running test before deleting this website" : "Delete this website from funnel testing"}
+            aria-label={`Delete ${g.label} from funnel testing`}
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
           </div>
         </td>
       </tr>
@@ -1955,6 +2020,21 @@ export default function FunnelTestPage() {
 
   return (
     <div className="container mx-auto px-4 py-10">
+      {/* What the next tests run on, and the phone numbers they share */}
+      <div className="mb-8 grid gap-6 rounded-xl border bg-card p-5 lg:grid-cols-[3fr_2fr]">
+        <div>
+          <DeviceSelector value={deviceChoice} onChange={setDeviceChoice} />
+          {liveSubmit !== null && (
+            <p className={`mt-3 text-sm ${liveSubmit ? "font-medium text-red-700 dark:text-red-400" : "text-muted-foreground"}`}>
+              {liveSubmit
+                ? "Live submits are on: every test sends a real lead to the client."
+                : "Safe mode: tests stop before the contact details are sent, so no leads are created. SMS codes and thank-you pages aren't tested."}
+            </p>
+          )}
+        </div>
+        <OtpPoolPanel onStatus={s => setLiveSubmit(s.liveSubmit)} />
+      </div>
+
       {/* Header: same layout as the Home page's "Domain Status" */}
       <div className="mb-4 flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
         <div className="flex flex-col gap-1">
@@ -2059,6 +2139,9 @@ export default function FunnelTestPage() {
           <Link href="/funnel-test/issues" className="inline-flex items-center gap-1 hover:text-foreground hover:underline">
             <AlertCircle className="h-3.5 w-3.5" /> Issues overview
           </Link>
+          <Link href="/funnel-test/summary" className="inline-flex items-center gap-1 hover:text-foreground hover:underline">
+            <ListChecks className="h-3.5 w-3.5" /> All websites summary
+          </Link>
           {smsUsage && smsUsage.numbers.length > 0 && (
             <span
               className="inline-flex flex-wrap items-center gap-x-2"
@@ -2076,7 +2159,8 @@ export default function FunnelTestPage() {
                         : ""
                   }
                 >
-                  …{n.number.slice(-4)} {n.blockedAt ? "blocked" : smsUsage.limit ? `${n.used}/${smsUsage.limit}` : `${n.used} sent`}
+                  {/* "Number 1 (…9700)": the tester sends labels, never full numbers */}
+                  {n.number.startsWith("Number") ? n.number : `…${n.number.slice(-4)}`} {n.blockedAt ? "blocked" : smsUsage.limit ? `${n.used}/${smsUsage.limit}` : `${n.used} sent`}
                 </span>
               ))}
               {smsWarnings.length > 0 && (
@@ -2235,6 +2319,12 @@ export default function FunnelTestPage() {
         </p>
       ) : (
         <>
+          <DeviceReport
+            rows={visibleSites
+              .flatMap(g => testableFunnels(g.funnels))
+              .filter(f => f.test_status !== "running" && Object.values(f.test_results ?? {}).some(r => r?.run))
+              .map(f => ({ id: f.id, name: f.name, site: hostOf(f), results: f.test_results ?? {} }))}
+          />
           {/* Client websites first, then the ones added by hand on this page */}
           {/* One list for every website; ones added by hand carry an "Added manually" tag */}
           {renderSiteTable(visibleSites)}

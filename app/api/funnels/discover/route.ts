@@ -5,7 +5,11 @@ import { apiErrorMessage } from "@/utils/api-error";
 
 // Looks through client sites for their quote funnels (boiler, ASHP, air con, solar,
 // battery...) and adds any not already listed. Reads public pages only; nothing is
-// submitted. Pass domainId to check one client, or nothing to check them all.
+// submitted. Pass domainId to check one client, or nothing to check them all
+// (every client in Domains and every website added by hand).
+//
+// The search always starts from the website's homepage: the address typed in may be
+// one quote form, which doesn't link to the website's other funnels.
 export const maxDuration = 300;
 
 export async function POST(request: NextRequest) {
@@ -28,7 +32,7 @@ export async function POST(request: NextRequest) {
           id: null,
           domain_name: url.hostname.replace(/^www\./, ""),
           display_name: String(site.name || "").trim() || url.hostname,
-          uptime_url: url.toString(),
+          uptime_url: `${url.origin}/`,
         },
       ]);
       return NextResponse.json({ success: true, ...result });
@@ -39,12 +43,34 @@ export async function POST(request: NextRequest) {
     const { data: domains, error: domainsError } = await query;
     if (domainsError) throw domainsError;
 
-    const result = await discoverAndAddFunnels(supabase, domains || []);
+    // Websites added by hand (no client) are searched too, unless one of the clients
+    // above already covers the same website
+    let manual: { id: null; domain_name: string; display_name: string; uptime_url: string }[] = [];
+    if (!domainId) {
+      const { data: manualFunnels, error: manualError } = await supabase.from("funnels").select("name, url").is("domain_id", null);
+      if (manualError) throw manualError;
+      const bare = (h: string) => h.toLowerCase().replace(/^www\./, "");
+      const clientHosts = new Set((domains || []).map(d => bare(d.domain_name)));
+      const byHost = new Map<string, { id: null; domain_name: string; display_name: string; uptime_url: string }>();
+      for (const f of manualFunnels || []) {
+        try {
+          const u = new URL(f.url);
+          const host = bare(u.hostname);
+          if (clientHosts.has(host) || byHost.has(host)) continue;
+          byHost.set(host, { id: null, domain_name: host, display_name: String(f.name).split(" - ")[0] || host, uptime_url: `${u.origin}/` });
+        } catch {
+          // skip a malformed stored URL
+        }
+      }
+      manual = Array.from(byHost.values());
+    }
+
+    const result = await discoverAndAddFunnels(supabase, [...(domains || []), ...manual]);
     return NextResponse.json({ success: true, ...result });
   } catch (error: any) {
     console.error("Funnel discovery error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Funnel Test · Find funnels") },
       { status: 500 }
     );
   }

@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("UI check start error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Funnel Test · Landing page check") },
       { status: 500 }
     );
   }

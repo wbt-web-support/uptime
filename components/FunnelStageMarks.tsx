@@ -7,6 +7,7 @@ const STAGE_STYLE: Record<StageState, { mark: string; cls: string; note: string 
   failed: { mark: "✕", cls: "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-400", note: "failed" },
   none: { mark: "–", cls: "border-border text-muted-foreground", note: "not on this funnel" },
   pending: { mark: "·", cls: "border-dashed border-border text-muted-foreground/60", note: "not reached" },
+  safe: { mark: "■", cls: "border-dashed border-border text-muted-foreground", note: "stopped before submit (safe mode)" },
   unknown: { mark: "?", cls: "border-border text-muted-foreground", note: "not recorded for this older test - run it again" },
 };
 
@@ -16,6 +17,7 @@ const CELL_STYLE: Record<StageState, { mark: string; cls: string; word: string }
   failed: { mark: "✕", cls: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400", word: "Failed" },
   none: { mark: "–", cls: "bg-muted text-muted-foreground", word: "Not needed" },
   pending: { mark: "·", cls: "border border-dashed border-border text-muted-foreground", word: "Not reached" },
+  safe: { mark: "■", cls: "border border-dashed border-border text-muted-foreground", word: "Stopped (safe mode)" },
   unknown: { mark: "?", cls: "bg-muted text-muted-foreground", word: "Run again" },
 };
 

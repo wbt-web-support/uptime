@@ -71,7 +71,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("IP check error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Domains · IP check") },
       { status: 500 }
     );
   }

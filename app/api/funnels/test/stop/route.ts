@@ -31,7 +31,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("Funnel test stop error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Funnel Test · Stop test") },
       { status: 500 }
     );
   }

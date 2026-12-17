@@ -89,7 +89,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     console.error("Domain expiry check error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Domains · WHOIS check") },
       { status: 500 }
     );
   }

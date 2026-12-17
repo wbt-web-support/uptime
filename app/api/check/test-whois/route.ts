@@ -49,7 +49,7 @@ export async function GET(request: NextRequest) {
   } catch (error: any) {
     console.error("WHOIS API test error:", error);
     return NextResponse.json(
-      { error: apiErrorMessage(error) },
+      { error: apiErrorMessage(error, "Domains · WHOIS test") },
       { status: 500 }
     );
   }
