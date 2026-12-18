@@ -33,6 +33,7 @@ import {
   type ViewportName,
 } from "./aiWalker";
 import { classifyOutbound } from "./qa/network";
+import { linkStatus, TESTER_HEADER } from "./linkCheck";
 import { DESIGN_CODE, type IssueCode } from "./issueCatalog";
 
 export const DEFAULT_MAX_PAGES = 30;
@@ -41,10 +42,10 @@ const VIEWPORTS: ViewportName[] = ["mobile", "desktop"];
 const MAX_LINK_CHECKS = 150;
 // Pages listed in the "pages checked" list at most (found, opened or not)
 const MAX_LISTED = 500;
+const AI_REVIEWS_AT_ONCE = 4;
 // AI screenshot reviews per run at most (key pages first, then the most flagged)
 const MAX_AI_REVIEWS = Number(process.env.WBT_SITE_AI_REVIEW_MAX || 20);
 const PAGE_TIMEOUT_MS = 30_000;
-const TESTER_HEADER = { "X-WBT-Funnel-Tester": "1" };
 
 // Key pages: always given the AI review (when the AI budget allows)
 const KEY_PAGE = /quote|contact|pric|cost|finance|book|boiler|heat-?pump|ashp|solar|batter|ev-?charg|charger|air-?con|roof|service|about/i;
@@ -227,10 +228,26 @@ function samePageMap(raw: string, base: URL): boolean {
   }
 }
 
+/**
+ * One page, however it is linked: "/solar" and "/solar/" are the same page (the site
+ * redirects one to the other), so only one of them is opened and listed.
+ */
+export function pageKey(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.origin}${u.pathname.replace(/\/+$/, "") || "/"}${u.search}`;
+  } catch {
+    return url;
+  }
+}
+
 /** The page list: homepage first, then key pages, then the rest, max pages in all. */
-function orderPages(start: URL, urls: string[], max: number): string[] {
+export function orderPages(start: URL, urls: string[], max: number): string[] {
   const home = samePage(start.origin + "/", start)!;
-  const unique = [...new Set([home, ...urls])];
+  // The first way each page was found is kept
+  const byKey = new Map<string, string>();
+  for (const u of [home, ...urls]) if (!byKey.has(pageKey(u))) byKey.set(pageKey(u), u);
+  const unique = [...byKey.values()];
   const depth = (u: string) => new URL(u).pathname.split("/").filter(Boolean).length;
   const rest = unique.filter((u) => u !== home).sort((a, b) => depth(a) - depth(b) || a.localeCompare(b));
   const key = rest.filter((u) => KEY_PAGE.test(new URL(u).pathname));
@@ -352,6 +369,10 @@ const PAGE_CHECKS_SCRIPT = String.raw`(function (mobile, deviceWidth) {
   var imgs = document.images;
   for (var q = 0; q < imgs.length; q++) {
     var im = imgs[q];
+    // An empty src (a photo-upload preview waiting for a picture) is not a broken image:
+    // the browser would name the page itself as its address
+    var given = (im.getAttribute("src") || "").trim();
+    if (!im.currentSrc && (given === "" || given === "#")) continue;
     var src = im.currentSrc || im.src;
     if (src && im.complete && im.naturalWidth === 0 && out.brokenImages.length < 10) out.brokenImages.push(src.slice(0, 200));
   }
@@ -416,19 +437,6 @@ function writeCache(cache: ReviewCache) {
 // ---------------------------------------------------------------------------
 // 4. Broken internal links (checked once per website, shared by all pages)
 // ---------------------------------------------------------------------------
-async function linkStatus(url: string): Promise<number | string> {
-  try {
-    let res = await fetch(url, { method: "HEAD", headers: TESTER_HEADER, redirect: "follow", signal: AbortSignal.timeout(10_000) });
-    // Some servers refuse HEAD: ask again with GET
-    if (res.status === 405 || res.status === 403 || res.status === 501) {
-      res = await fetch(url, { method: "GET", headers: TESTER_HEADER, redirect: "follow", signal: AbortSignal.timeout(10_000) });
-      res.body?.cancel().catch(() => {});
-    }
-    return res.status;
-  } catch (err) {
-    return err instanceof Error ? err.message.slice(0, 80) : "no answer";
-  }
-}
 
 // ---------------------------------------------------------------------------
 // The check
@@ -438,6 +446,8 @@ export interface SiteCheckOptions {
   screenshotDir: string;
   onProgress?: (message: string) => void;
   shouldStop?: () => boolean;
+  /** One page at a time, for a website that blocked the tester before (default: mobile and desktop together) */
+  oneAtATime?: boolean;
 }
 
 async function openPage(browser: Browser, viewport: ViewportName) {
@@ -568,10 +578,13 @@ export async function checkWholeSite(startUrl: string, opts: SiteCheckOptions): 
       // Opens at most maxPages pages, but keeps every link it reads for the "pages checked" list
       while (queue.length && visited.size < maxPages && !stop()) {
         const next = queue.shift()!;
-        if (visited.has(next)) continue;
-        visited.add(next);
+        // "/solar" and "/solar/" are one page: opened once
+        if (visited.has(pageKey(next))) continue;
+        visited.add(pageKey(next));
         try {
           await page.goto(next, { waitUntil: "domcontentloaded", timeout: PAGE_TIMEOUT_MS });
+          // Links a script adds (often the footer: privacy, terms) only show once the page has loaded
+          await page.waitForLoadState("load", { timeout: 5000 }).catch(() => {});
           const hrefs = (await page.evaluate(`Array.from(document.querySelectorAll("a[href]"), function (a) { return a.href; })`)) as string[];
           for (const h of hrefs) {
             const any = sameSite(h, start);
@@ -594,9 +607,9 @@ export async function checkWholeSite(startUrl: string, opts: SiteCheckOptions): 
 
     // 2. Each page, each device: the checks done in code, and a screenshot
     const pending: { page: SitePageResult; viewport: ViewportName; shot: string; hash: string; score: number }[] = [];
-    for (const viewport of VIEWPORTS) {
+    const checkDevice = async (viewport: ViewportName, from = 0) => {
       const { context, page, blocked } = await openPage(browser, viewport);
-      for (let i = 0; i < list.length && !stop(); i++) {
+      for (let i = from; i < list.length && !stop(); i++) {
         const url = list[i];
         const u = new URL(url);
         let entry = pages.find((p) => p.url === url);
@@ -679,6 +692,31 @@ export async function checkWholeSite(startUrl: string, opts: SiteCheckOptions): 
         }
       }
       await context.close();
+    };
+    const checkAll = async (from: number) => {
+      if (opts.oneAtATime) for (const viewport of VIEWPORTS) await checkDevice(viewport, from);
+      else await Promise.all(VIEWPORTS.map((v) => checkDevice(v, from)));
+    };
+    await checkAll(0);
+    // No sitemap: pages whose links only showed up once the pages had fully loaded
+    // (a script adds them, often in the footer: privacy, terms) are checked too, while
+    // under the page limit
+    if (source === "links" && list.length < maxPages && !stop()) {
+      const have = new Set(list.map(pageKey));
+      const more: string[] = [];
+      for (const u of found.keys()) {
+        const clean = samePage(u, start);
+        if (!clean || have.has(pageKey(clean))) continue;
+        have.add(pageKey(clean));
+        more.push(clean);
+      }
+      const extra = more.slice(0, maxPages - list.length);
+      if (extra.length) {
+        const from = list.length;
+        list.push(...extra);
+        log(`Also checking ${extra.length} page${extra.length === 1 ? "" : "s"} linked once the pages had loaded...`);
+        await checkAll(from);
+      }
     }
 
     // 3. Broken internal links, each checked once
@@ -703,31 +741,41 @@ export async function checkWholeSite(startUrl: string, opts: SiteCheckOptions): 
     }
 
     // 4. The AI review: key pages and flagged pages, cached by content, within budget
-    pending.sort((a, b) => b.score - a.score);
+    // (same score: in page order, so which ones fit the budget doesn't change by chance)
+    pending.sort((a, b) => b.score - a.score || a.shot.localeCompare(b.shot));
     let budget = MAX_AI_REVIEWS;
-    for (const p of pending) {
-      if (stop()) break;
+    // Pages with the same content share one review, also while it is still running
+    const running = new Map<string, Promise<string[]>>();
+    const reviewOne = async (p: (typeof pending)[number]) => {
       const vr = p.page.viewports[p.viewport]!;
-      const cached = cache[p.hash];
+      const cached = cache[p.hash]?.issues ?? running.get(p.hash);
       let issues: string[];
       if (cached) {
-        issues = cached.issues;
+        issues = await cached;
         vr.ai = "cached";
         aiReviews.cached++;
       } else if (budget > 0) {
         budget--;
         log(`AI design review: ${p.page.path} (${p.viewport})`);
-        issues = await checkUiIssues(p.shot, p.viewport, log);
+        const review = checkUiIssues(p.shot, p.viewport, log);
+        running.set(p.hash, review);
+        issues = await review;
         cache[p.hash] = { issues, at: new Date().toISOString() };
         vr.ai = "reviewed";
         aiReviews.reviewed++;
       } else {
         vr.ai = "budget";
         aiReviews.skipped++;
-        continue;
+        return;
       }
       for (const issue of issues) vr.findings.push({ kind: "ai", text: issue, key: `ai|${issue.toLowerCase().slice(0, 80)}` });
-    }
+    };
+    const queue = [...pending];
+    await Promise.all(
+      Array.from({ length: AI_REVIEWS_AT_ONCE }, async () => {
+        for (let p = queue.shift(); p && !stop(); p = queue.shift()) await reviewOne(p);
+      })
+    );
     writeCache(cache);
   } finally {
     await browser.close().catch(() => {});
@@ -805,8 +853,8 @@ export function buildCoverage(input: CoverageInput): CoverageRow[] {
   const seen = new Set<string>();
   const foundIn = (url: string): CoverageSource[] => [...(input.found.get(url) ?? new Set<CoverageSource>(["sitemap"]))].sort();
   for (const url of input.checkedList) {
-    if (seen.has(url)) continue;
-    seen.add(url);
+    if (seen.has(pageKey(url))) continue;
+    seen.add(pageKey(url));
     const entry = input.pages.find((p) => p.url === url);
     const views = entry ? (Object.entries(entry.viewports) as [ViewportName, PageViewportResult][]) : [];
     const row: CoverageRow = { url, path: pathOf(url), title: entry?.title ?? "", status: "checked", result: "", reason: "", foundIn: foundIn(url) };
@@ -827,9 +875,11 @@ export function buildCoverage(input: CoverageInput): CoverageRow[] {
     }
     rows.push(row);
   }
-  const rest = [...input.found.keys()].filter((u) => !seen.has(u)).sort((a, b) => pathOf(a).localeCompare(pathOf(b)));
+  const rest = [...input.found.keys()].filter((u) => !seen.has(pageKey(u))).sort((a, b) => pathOf(a).localeCompare(pathOf(b)));
   for (const url of rest) {
-    seen.add(url);
+    // The same page linked with and without a trailing slash is listed once
+    if (seen.has(pageKey(url))) continue;
+    seen.add(pageKey(url));
     const skip = skipReason(url);
     const s = input.linkStatuses.get(url);
     const link = s === undefined ? "" : typeof s === "number" && s < 400 ? ` Its link works (${s}).` : ` Its link is broken (${s}).`;

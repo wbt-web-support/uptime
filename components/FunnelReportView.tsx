@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@/utils/supabase/client";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AlertCircle, CheckCircle, XCircle } from "lucide-react";
+import { JourneyView } from "@/components/funnel-test/JourneyView";
 import {
   buildSummary,
   describeSiteRequestProblem,
@@ -185,6 +186,13 @@ function TestReport({ report }: { report: WalkReport }) {
 
   return (
     <div className="space-y-4">
+      <JourneyView report={report} pictureUrl={shot} problem={explanation && explanation.owner !== "stopped" ? { title: explanation.title, what: explanation.what, fix: explanation.fix } : null} />
+
+      <details className="rounded-xl border bg-background">
+      <summary className="cursor-pointer px-5 py-4 text-sm font-semibold">
+        Technical details <span className="font-normal text-muted-foreground">for developers: errors, requests, tracking and what the AI decided</span>
+      </summary>
+      <div className="space-y-4 border-t p-4">
       {/* Same six cards as the funnel tester's own report */}
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
         {buildSummary(report).map(item => {
@@ -310,6 +318,8 @@ function TestReport({ report }: { report: WalkReport }) {
           <FinalActions actions={report.finalActions} />
         </div>
       )}
+      </div>
+      </details>
     </div>
   );
 }

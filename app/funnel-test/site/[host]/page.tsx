@@ -12,11 +12,12 @@ import { LiveRunPanel, type LiveRuns } from "@/components/funnel-test/LiveRunPan
 import PricingPanel from "@/components/funnel-test/PricingPanel";
 import FullQaReport from "@/components/funnel-test/FullQaReport";
 import { IssueFilterTabs, IssueList, issueCounts, type IssueFilter } from "@/components/funnel-test/IssueList";
+import { Picture } from "@/components/funnel-test/JourneyView";
 import { useKnownIssues } from "@/utils/known-issues";
 import { deviceFailing, deviceIssues, deviceKnownOnly, type DeviceResultLike, type SiteIssue } from "@/utils/site-issues";
 import { AlertCircle, ArrowLeft, ChevronDown, ChevronUp, ExternalLink, Monitor, Play, RefreshCw, Search, Smartphone, Square, X } from "lucide-react";
 import { apiErrorMessage } from "@/utils/api-error";
-import { deriveStages, explainFailure, onlySafeStops, SAFE_STOP_WORDS, STAGES, type StageState } from "@/utils/funnel-report";
+import { deriveStages, explainFailure, onlySafeStops, SAFE_STOP_WORDS, STAGES, wasCutOff, type StageState } from "@/utils/funnel-report";
 import { isChooserFunnel } from "@/utils/funnel-discovery";
 import type { HealthResult } from "@/utils/funnel-health";
 
@@ -68,7 +69,7 @@ interface UiResult {
   quote_buttons_found: number;
   quote_buttons_working: number;
   // Each button clicked and what it did; missing on older checks
-  quote_buttons?: { label: string; position: string | null; works: boolean; outcome: string }[];
+  quote_buttons?: { label: string; position: string | null; works: boolean; outcome: string; picture?: string | null; box?: { x: number; y: number; w: number; h: number } | null }[];
   // UK spelling / grammar mistakes in the page text; desktop only, missing on older checks
   grammar_issues?: { found: string; suggestion: string; reason: string; status?: "fix" | "fixed" }[] | null;
   // Where the quote buttons were checked: the homepage, or a service page when it had none
@@ -668,6 +669,7 @@ export default function SiteReportPage() {
     if (knownOnly(f)) return { text: "Known issue · quiet", tone: "muted" };
     if (f.test_status === "passed") return { text: "Working", tone: "green" };
     if (onlySafeStops(f)) return { text: `Form OK · ${SAFE_STOP_WORDS}`, tone: "muted" };
+    if (wasCutOff(f)) return { text: "Interrupted · run again", tone: "amber" };
     return { text: "Not tested yet", tone: "muted" };
   };
   // Failing (and running) funnels first, then working, then not tested
@@ -706,14 +708,15 @@ export default function SiteReportPage() {
   const grammarToFix = Array.isArray(grammar) ? grammar.filter(g => g.status !== "fixed").length : 0;
   // Landing page buttons with the same text, as one line: "GET A FREE QUOTE ×6"
   const groupQuoteButtons = (list: NonNullable<UiResult["quote_buttons"]>) => {
-    const groups = new Map<string, { label: string; total: number; works: number; positions: Record<string, number>; to: Set<string>; problems: string[] }>();
+    type Problem = { outcome: string; picture: string | null; box: { x: number; y: number; w: number; h: number } | null; position: string | null };
+    const groups = new Map<string, { label: string; total: number; works: number; positions: Record<string, number>; to: Set<string>; problems: Problem[] }>();
     for (const b of list) {
       const label = b.label || "(no text)";
       if (!groups.has(label)) groups.set(label, { label, total: 0, works: 0, positions: {}, to: new Set(), problems: [] });
       const g = groups.get(label)!;
       g.total++;
       if (b.works) g.works++;
-      else g.problems.push(b.outcome);
+      else g.problems.push({ outcome: b.outcome, picture: b.picture ?? null, box: b.box ?? null, position: b.position });
       // "top of page" -> "top"
       const pos = b.position?.replace(/ of (the )?page$/i, "");
       if (pos) g.positions[pos] = (g.positions[pos] ?? 0) + 1;
@@ -1140,9 +1143,19 @@ export default function SiteReportPage() {
                               {g.to.size > 0 && <> → {Array.from(g.to).join(", ")}</>}
                             </p>
                             {g.problems.map((p, i) => (
-                              <p key={i} className="mt-0.5 text-xs text-amber-700 dark:text-amber-400">
-                                ⚠️ {p}
-                              </p>
+                              <div key={i} className="mt-2 space-y-2">
+                                <p className="text-sm text-red-700 dark:text-red-400">
+                                  <span className="font-semibold">Not working{p.position ? ` (${p.position})` : ""}:</span> {p.outcome}
+                                </p>
+                                {p.picture && (
+                                  <Picture
+                                    src={`/api/funnels/screenshot?path=${encodeURIComponent(p.picture)}`}
+                                    alt={`The "${g.label}" button that doesn't work, marked in red`}
+                                    boxes={p.box ? [{ box: p.box, number: null }] : []}
+                                    mobile={d === "mobile"}
+                                  />
+                                )}
+                              </div>
                             ))}
                           </div>
                           <span className={`shrink-0 text-sm font-medium ${g.works === g.total ? "text-green-600 dark:text-green-400" : "text-amber-600 dark:text-amber-400"}`}>

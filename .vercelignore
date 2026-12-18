@@ -1,3 +1,11 @@
 # The funnel tester runs on its own server (Railway/Docker), not on Vercel
-tester/
+# - except the files the dashboard shares with it (they import nothing from the tester)
+tester/*
+!tester/src/
+tester/src/*
+!tester/src/issueCatalog.ts
+!tester/src/journey.ts
+!tester/src/qa/
+tester/src/qa/*
+!tester/src/qa/expectedEvents.ts
 funnel-tester/

@@ -4,6 +4,7 @@
 // run the same way that tool does. Safe to
 // import on the client and the server.
 import { catalogEntry, classifyFailure, issueFingerprint, type IssueCode, type IssueSeverity, type IssueWho } from "@/tester/src/issueCatalog";
+import type { JourneyStep, PageProblem } from "@/tester/src/journey";
 
 export interface PlannedActionLike {
   type: string;
@@ -123,6 +124,10 @@ export interface WalkReport {
     screenshot: string;
     tracking?: { gtmPresent: boolean; gtagPresent: boolean };
     uiIssues: string[];
+    /** In plain words, from tester/src/journey.ts; not in older reports */
+    journey?: JourneyStep;
+    /** Broken pictures and links first seen on this step, each marked on a picture */
+    problems?: PageProblem[];
   }[];
   consoleErrors: string[];
   pageErrors: string[];
@@ -195,12 +200,28 @@ export function onlySafeStops(f: { test_status: string | null; test_results: Par
   return f.test_status === "error" && results.length > 0 && results.every(r => stoppedBySafeMode(r?.failure));
 }
 
+// A test that was cut off (the tester restarted, its browser closed, or someone pressed
+// Stop) says nothing about the website: it is never counted as failing, only "run again"
+const CUT_OFF = /^Stopped by user|interrupted|tester restarted|browser (window )?(was )?closed|Target (page, context or browser )?(has been )?closed/i;
+export const isCutOff = (failure: string | null | undefined) => CUT_OFF.test(failure ?? "");
+
+/** Every device of the last test was cut off, or the whole test was (nothing else failed). */
+export function wasCutOff(f: { test_status: string | null; test_failure?: string | null; test_results: Partial<Record<string, { failure: string | null }>> | null }): boolean {
+  if (f.test_status !== "error" && f.test_status !== "failed") return false;
+  // The whole test was cut off (its device results, if any, are from an older test)
+  if (/^(Test was interrupted|Stopped by user)/i.test(f.test_failure ?? "")) return true;
+  const results = Object.values(f.test_results ?? {}).filter((r): r is { failure: string | null } => !!r);
+  if (results.length === 0) return isCutOff(f.test_failure);
+  // Safe mode stopping on one device and the other cut off: still nothing failed
+  return results.some(r => isCutOff(r.failure)) && results.every(r => isCutOff(r.failure) || stoppedBySafeMode(r.failure));
+}
+
 // Did this device reach the thank-you page?
 export type DeviceOutcome = "yes" | "flaky" | "no" | "not_submitted" | "stopped";
 export function deviceOutcome(r: { status: string; failure: string | null; run?: RunDigest | null }): DeviceOutcome {
   if (r.status === "passed") return r.run?.outcome === "flaky" ? "flaky" : "yes";
   if (stoppedBySafeMode(r.failure)) return "not_submitted";
-  if (/^Stopped by user|interrupted/i.test(r.failure ?? "")) return "stopped";
+  if (isCutOff(r.failure)) return "stopped";
   return "no";
 }
 
@@ -548,7 +569,7 @@ export function explainIssue(code: string, detail = "", subject = ""): Explanati
 export type StageState = "ok" | "failed" | "none" | "pending" | "safe" | "unknown";
 
 /** The words shown for a stage safe mode stopped before */
-export const SAFE_STOP_WORDS = "Stopped before submit (safe mode)";
+export const SAFE_STOP_WORDS = "Not tested (stopped before Submit)";
 export type StageKey = "form" | "otp" | "results" | "buttons";
 export type FunnelStages = Record<StageKey, StageState>;
 
@@ -580,12 +601,13 @@ export function deriveStages(result: {
 }): FunnelStages {
   const completed = result.status === "passed";
   const failure = result.failure ?? "";
-  const stopped = /^Stopped by (user|safe mode)|interrupted/i.test(failure);
+  const stopped = /^Stopped by safe mode/i.test(failure) || isCutOff(failure);
   const otpSeen = result.otp_seen ?? null;
   const otpFailed = !completed && !stopped && OTP_FAILURE.test(failure);
   // Safe mode filled the form and stopped on purpose right before sending it
   if (SAFE_STOP.test(failure)) {
-    return { form: "ok", otp: otpSeen === false ? "none" : "safe", results: "safe", buttons: "safe" };
+    // Nothing was sent, so nobody knows yet whether a code is asked for
+    return { form: "ok", otp: "safe", results: "safe", buttons: "safe" };
   }
 
   const form: StageState = completed || otpFailed || (otpSeen && !stopped) ? "ok" : stopped ? "pending" : "failed";
@@ -694,7 +716,9 @@ export function buildSummary(report: WalkReport): SummaryItem[] {
       ? { title: "OTP", value: "Failed", note: "Code not entered", tone: "bad" }
       : otpSteps.length > 0
         ? { title: "OTP", value: "Auto-filled", note: "SMS code entered", tone: "good" }
-        : { title: "OTP", value: "Not needed", note: "No SMS step", tone: "neutral" };
+        : SAFE_STOP.test(failure)
+          ? { title: "OTP", value: "Not tested", note: "Stopped before Submit", tone: "neutral" }
+          : { title: "OTP", value: "Not needed", note: "No SMS step", tone: "neutral" };
 
   const trackingOk = report.gtmPresentThroughout && report.gtagPresentThroughout;
   const tracking: SummaryItem = !recorded

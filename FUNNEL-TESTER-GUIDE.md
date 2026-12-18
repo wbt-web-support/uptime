@@ -72,7 +72,7 @@ Every test runs in safe mode unless all safety checks pass, so a test can never 
 | Contact details used | Placeholder test details | A secret test email (qa+secret-run@domain) and a test phone number |
 | Emails | None sent | Created by Laravel but delivered only to the QA inbox, never the client |
 | Leads in the CRM | None | Marked as test and kept out of the client's CRM |
-| What the result says | "Stopped before submit (safe mode)" plus the reason | Passed or failed, with every issue |
+| What the result says | "Not tested (stopped before Submit)" plus the reason | Passed or failed, with every issue |
 
 What the tester always blocks, in both modes:
 
@@ -118,6 +118,25 @@ Step by step:
 
 ---
 
+### How fast tests run
+
+| | Safe mode | Real test submits |
+|---|---|---|
+| Mobile and desktop | At the same time | Mobile first, then desktop |
+| Pause between two tests on one website | 15 seconds | 90 seconds |
+
+A website that blocks the tester or stops answering gets the slower pace for 7 days. To change the pace, set `FUNNEL_PARALLEL_DEVICES` or `FUNNEL_SITE_PAUSE_SEC` in `tester/.env.local`.
+
+### See exactly what the tester did
+
+On a website page, press **Step by step** next to a device. It shows the test as a story:
+
+1. **The overview:** every question and the answer given, from the first page to the last. Click a line to jump to it.
+2. **Each step:** the page, a picture with a red box around what was clicked, and where that click went.
+3. **The end:** finished, stopped on purpose before Submit, or stuck, and which parts were not tested.
+
+Errors, requests and tracking are under **Technical details** at the bottom. Tests from before this was added open too, but without the red boxes: run the test again to get them.
+
 ## 5. Reading the results
 
 A funnel is "not working" only when its test failed or a results-page button failed. Everything else is listed but doesn't change the status.
@@ -125,7 +144,7 @@ A funnel is "not working" only when its test failed or a results-page button fai
 | Status | Meaning | What to do |
 | --- | --- | --- |
 | Working | The form went through on every device tested | Nothing |
-| Stopped before submit (safe mode) | The form worked up to the contact details; Submit wasn't pressed | Nothing, or fix the checklist to test the rest |
+| Not tested (stopped before Submit) | The form worked up to the contact details; Submit wasn't pressed | Nothing, or fix the checklist to test the rest |
 | Not working | The test failed, or a results-page button failed | Open the issue and follow its steps |
 | Known issue · quiet | Every problem on it was marked as known | Nothing until it wakes up again |
 | Testing… | A test is running now | Watch the live view on the website page |

@@ -79,7 +79,7 @@ globalThis.fetch = (async (input: any, init: any) => {
 }) as typeof fetch;
 
 // ---------------------------------------------------------------- fake Laravel + dummy funnel
-type Mode = { qaApi: "ok" | "off"; leak: boolean; mailLeak: boolean; wrongGuess?: boolean; stripeLeak?: boolean };
+type Mode = { qaApi: "ok" | "off"; leak: boolean; mailLeak: boolean; wrongGuess?: boolean; stripeLeak?: boolean; brokenImage?: boolean; deadEnd?: boolean };
 // A made-up Stripe live secret key, planted in the funnel's script for scenario 5
 const FAKE_STRIPE_KEY = "sk_live_" + "51TestOnlyNotARealKeyAbC123xyz";
 let mode: Mode = { qaApi: "ok", leak: false, mailLeak: false };
@@ -199,7 +199,12 @@ const funnelServer = http.createServer((req, res) => {
           (mode.stripeLeak ? `<script src="/funnel/app.js"></script>` : "")
       );
     }
-    if (p === "rooms") return html("Rooms", options("rooms", ["One", "Two", "Three"], "/funnel/details"));
+    // "One" sends the visitor to a callback page instead of the quote (seen: EV "Over 25 metres")
+    if (p === "callback/" || p === "callback") return html("Call us", `<h2>We'll call you back</h2><input id="cb-name"><button id="cb-send">Request a call</button>`);
+    if (p === "rooms" && mode.deadEnd)
+      return html("Rooms", `<h2 id="rooms">rooms?</h2><button class="opt" onclick="location='/funnel/callback/'">One</button> <button class="opt" onclick="location='/funnel/details'">Two</button>`);
+    if (p === "rooms")
+      return html("Rooms", (mode.brokenImage ? `<img src="/funnel/rooms-icon.png" width="60" height="60" alt="rooms"> <a href="/funnel/old-prices">Our prices</a>` : "") + options("rooms", ["One", "Two", "Three"], "/funnel/details"));
     if (p === "details") return html("Details", detailsPage());
     if (p === "otp") {
       return html(
@@ -226,6 +231,7 @@ const otherServer = http.createServer((req, res) => {
 // ---------------------------------------------------------------- fake AI
 const aiInputs: string[] = [];
 let guessCorrected = false;
+let deadEndCorrected = false;
 const aiServer = http.createServer((req, res) => {
   let raw = "";
   req.on("data", (d) => (raw += d));
@@ -258,7 +264,16 @@ const aiServer = http.createServer((req, res) => {
       guessCorrected = true;
     }
     const names = [...htmlPart.matchAll(/<button[^>]*>\s*(Gas|Oil|Electric|One|Two|Three)/g)].map((m) => m[1]);
-    reply({ actions: [{ type: "click", selector: `button:has-text('${names[0] ?? "Gas"}')`, frame: 0 }] });
+    // Like the real model: picks the dead-end answer again, until told it leads out of the quote
+    if (mode.deadEnd && names[0] === "One") {
+      if (text.includes("leads OUT of the quote")) {
+        deadEndCorrected = true;
+        return reply({ actions: [{ type: "click", selector: "button:has-text('Two')", frame: 0 }] });
+      }
+      return reply({ actions: [{ type: "click", selector: "button:has-text('One')", frame: 0 }] });
+    }
+    // "check" on a card that opens the next page: seen on the heat pump landing page
+    reply({ actions: [{ type: mode.wrongGuess ? "check" : "click", selector: `button:has-text('${names[0] ?? "Gas"}')`, frame: 0 }] });
   });
 });
 
@@ -347,13 +362,38 @@ async function main() {
 
     // Everything else set up for a QA submit, but this site is not on the list
     process.env.WBT_ALLOWED_SUBMIT_HOSTS = "funnels.webuildtrades.com";
-    const { result } = await run("0 site not on the allowed-sites list", { qaApi: "ok", leak: false, mailLeak: false }, true);
+    const { result } = await run("0 site not on the allowed-sites list", { qaApi: "ok", leak: false, mailLeak: false, brokenImage: true }, true);
     check("run stayed in safe mode", result.qa?.mode === "safe", result.qa?.mode);
+    // A picture on the "rooms" step that answers 404: in the report, with its step
+    const img = result.qa?.issues.find((i: any) => i.code === "FORM_BROKEN_IMAGE");
+    check("a broken image in the quote form is reported, with its step", !!img && /\/rooms$/.test(result.steps.find((s: any) => s.stepNumber === img.step)?.url ?? "") && /rooms-icon\.png/.test(img.what) && /404/.test(img.what), img ? `${img.step} (${result.steps.map((s: any) => s.stepNumber + "=" + s.url).join(" ")}): ${img.what}` : "missing");
+    const problems = result.steps.flatMap((s: any) => s.problems ?? []);
+    check("the broken picture and link are each listed once, not on every step", problems.length === 2, problems.map((p: any) => `${p.kind} ${p.target}`).join(" | "));
+    const link = result.qa?.issues.find((i: any) => i.code === "FORM_BROKEN_LINK");
+    check("a broken link in the quote form is reported, with its step", !!link && /Our prices/.test(link.what) && /doesn't exist \(404\)/.test(link.what), link?.what ?? "missing");
+    const inView = (p: any) => !!p.picture && fs.existsSync(p.picture) && p.box && p.box.w > 0 && p.box.h > 0 && p.box.x >= 0 && p.box.y >= 0 && p.box.x + p.box.w <= 100.1 && p.box.y + p.box.h <= 100.1;
+    check("each one has a picture with a red box around it", problems.length === 2 && problems.every(inView), JSON.stringify(problems.map((p: any) => p.box)));
+
+    // The AI picks an answer that led out of the quote again: not pressed, asked again
+    const dead = await run("0c AI repeats a dead-end answer", { qaApi: "ok", leak: false, mailLeak: false, deadEnd: true }, false);
+    const ones = dead.result.steps.filter((s: any) => (s.actions ?? []).some((a: any) => /'One'/.test(a.selector))).length;
+    check("a dead-end answer is pressed once, then the AI is made to pick another", deadEndCorrected && ones === 1, `pressed "One" ${ones} time(s), corrected ${deadEndCorrected}`);
+    check("the walk then reaches the contact details", dead.result.diagnostics.outcome === "not_submitted", dead.result.failure ?? "");
 
     // The AI names a button that does not exist: asked again, and the walk goes on
     const guess = await run("0b AI makes up a button name", { qaApi: "ok", leak: false, mailLeak: false, wrongGuess: true }, false);
     check("a made-up button name is corrected and the walk reaches the contact details", guessCorrected && guess.result.diagnostics.outcome === "not_submitted", guess.result.failure ?? "");
     check("the correction is not counted as the website needing a retry", guess.result.diagnostics.retries.length === 0);
+    const slowest = Math.max(0, ...guess.progress.map((l) => Number(/actions ([\d.]+)s/.exec(l)?.[1] ?? 0)));
+    check("no 30 second wait for a card whose page has gone", slowest > 0 && slowest < 15, `slowest click ${slowest}s`);
+    // The journey the dashboard shows (journey.ts)
+    const { buildJourney } = await import("../src/journey");
+    const story = buildJourney(guess.result);
+    check("journey: each click by its own words, in order", story.cards.slice(0, 2).map((c) => c.did.map((d) => d.name).join("+")).join(" > ") === "Gas > One", story.cards.map((c) => c.did.map((d) => d.name).join("+")).join(" > "));
+    check("journey: the wrong guess is told with the step it belongs to", story.cards[1]?.missedTries === 1);
+    check("journey: where each click went", story.cards[0]?.moved === "new-page" && /\/rooms$/.test(story.cards[0]?.wentTo?.url ?? ""), story.cards[0]?.wentTo?.url);
+    check("journey: ends before the details are sent", story.end === "stopped-before-send" && story.cards.at(-1)?.moved === "not-sent");
+    check("journey: a picture and a marked place for every click", story.cards.every((c) => !!c.picture && fs.existsSync(c.picture) && c.did.some((d) => !!d.box)));
     check("nothing submitted", leads.length === 0, `${leads.length} lead(s)`);
     check("report says why: not on the allowed-sites list", /not on the allowed-sites list/.test(result.qa?.submit.reason ?? ""), result.qa?.submit.reason ?? "");
     process.env.WBT_ALLOWED_SUBMIT_HOSTS = "127.0.0.1";

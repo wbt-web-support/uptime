@@ -12,6 +12,8 @@ import { checkPath, rulesFor, type PathCheck } from "./pricing";
 // QA test mode (see README-QA-TEST-MODE.md)
 import { addConsoleFilter, deepRedact, installConsoleRedaction, redactSecret } from "./qa/identity";
 import { hideNumbers, hideNumbersDeep, numberLabel } from "./phoneMask";
+import { isCareful, markCareful, needsCare, paceFor, type Pace } from "./pacing";
+import { checkSubmitGuard } from "./qa/guard";
 import { EXPECTED_EVENTS } from "./qa/expectedEvents";
 import { hideStripeSecrets } from "./qa/network";
 import { allowedSubmitHosts, approvedHosts, envAllowedSubmitHosts, isApprovedHost, qaApiHost, qaConfig, setApprovedHost, setSubmitSite, submitSites } from "./qa/config";
@@ -430,10 +432,9 @@ interface BatchStatus {
 
 const MAX_BATCH_SIZE = 20;
 
-// Mobile first, then desktop - one after the other, so desktop can repeat mobile's
-// answers. FUNNEL_PARALLEL_DEVICES=true runs both at the same time instead: quicker, but
-// each device needs its own test number and only shares the random choice of answers.
-const PARALLEL_DEVICES = process.env.FUNNEL_PARALLEL_DEVICES === "true";
+// Safe mode: mobile and desktop at the same time (pacing.ts), sharing the random choice of
+// answers. Real submits: mobile first, then desktop, so desktop can repeat mobile's answers
+// and one test number is enough. FUNNEL_PARALLEL_DEVICES=true / false decides it for both.
 
 // The test numbers, their limits and every code send live in otpPool.ts, shared by all
 // websites and both devices.
@@ -786,6 +787,7 @@ app.post("/check-site", (req, res) => {
           if (job.messages.length > 300) job.messages.splice(0, 100);
         },
         shouldStop: () => !!job.cancelled,
+        oneAtATime: isCareful(CAREFUL_SITES_FILE, site),
       });
       mkdirSync(REPORT_DIR, { recursive: true });
       job.reportFile = `site-check-${job.id}.json`;
@@ -1014,10 +1016,15 @@ function parseBatchItems(items: unknown): BatchItemInput[] {
 const siteRuns = new Map<string, Promise<void>>();
 // ...and a breather between two tests of the same site, so a few in a row don't
 // look like an attack to its firewall (seen on DDJ Heating: blocked after a day of
-// back-to-back tests and landing page checks)
-const SITE_PAUSE_SEC = Number(process.env.FUNNEL_SITE_PAUSE_SEC || 90);
+// back-to-back tests and landing page checks). How long: pacing.ts.
+const CAREFUL_SITES_FILE = path.join(DATA_DIR, "careful-sites.json");
+async function paceOf(url: string): Promise<Pace> {
+  // Safe unless the guard would let this test really submit
+  const safe = !liveSubmitAllowed() || !(await checkSubmitGuard(url).then((g) => g.ok, () => false));
+  return paceFor({ safe, careful: isCareful(CAREFUL_SITES_FILE, siteKey(url)) });
+}
 const siteLastTestEnd = new Map<string, number>();
-async function oneTestPerSite(url: string, onWait: (note: string) => void, run: () => Promise<void>): Promise<void> {
+async function oneTestPerSite(url: string, onWait: (note: string) => void, run: (pace: Pace) => Promise<void>): Promise<void> {
   const key = siteKey(url);
   const before = siteRuns.get(key);
   let release!: () => void;
@@ -1029,13 +1036,14 @@ async function oneTestPerSite(url: string, onWait: (note: string) => void, run: 
       onWait("Waiting - another test of this website is running; this one starts when it finishes");
       await before;
     }
+    const pace = await paceOf(url);
     const sinceLast = Date.now() - (siteLastTestEnd.get(key) ?? 0);
-    if (sinceLast < SITE_PAUSE_SEC * 1000) {
-      const waitMs = SITE_PAUSE_SEC * 1000 - sinceLast;
+    if (sinceLast < pace.pauseSec * 1000) {
+      const waitMs = pace.pauseSec * 1000 - sinceLast;
       onWait(`Waiting ${Math.ceil(waitMs / 1000)}s - this website was tested a moment ago, and back-to-back visits can trip its firewall`);
       await new Promise((r) => setTimeout(r, waitMs));
     }
-    await run();
+    await run(pace);
   } finally {
     siteLastTestEnd.set(key, Date.now());
     release();
@@ -1054,6 +1062,13 @@ function firewallBlockFor(url: string): string | null {
   return `${block.message} Not visiting it again for ${left} more min, so the block can lift.`;
 }
 function noteFirewallBlock(url: string, message: string | null | undefined): void {
+  if (needsCare(message)) {
+    try {
+      markCareful(CAREFUL_SITES_FILE, siteKey(url));
+    } catch (err) {
+      logger.error("could not save that this website needs the careful pace", err);
+    }
+  }
   if (!message || !/^Blocked by the site's firewall/.test(message)) return;
   siteFirewallBlock.set(siteKey(url), { until: Date.now() + FIREWALL_COOLOFF_MIN * 60_000, message });
   logger.info(`${siteKey(url)}: its firewall blocked the tester - not visiting it for ${FIREWALL_COOLOFF_MIN} min`);
@@ -1140,6 +1155,7 @@ async function runOneViewport(
   } catch (err) {
     status.status = "failed";
     status.error = `Walk crashed: ${err}`;
+    noteFirewallBlock(url, status.error);
     logger.error(`walk crashed (batch item, ${viewport}) for ${url}`, err);
   }
 }
@@ -1206,8 +1222,8 @@ app.post("/run-batch", (req, res) => {
           logger.info(`${siteKey(item.url)}: ${note}`);
           viewports.forEach((v) => item.runs[v]!.messages.push(note));
         },
-        async () => {
-          if (PARALLEL_DEVICES && viewports.length === 2) {
+        async (pace) => {
+          if (pace.together && viewports.length === 2) {
             await Promise.all(viewports.map((v) => runDevice(v)));
             return;
           }

@@ -17,3 +17,5 @@ qa-approved-hosts.json
 qa-submit-sites.json
 # saved AI design notes (can quote a client's contact details)
 site-ui-review-cache.json
+# websites that get the careful pace (pacing.ts)
+careful-sites.json

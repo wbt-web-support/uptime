@@ -537,7 +537,9 @@ async function syncFunnelTestNow(
 
   if (statusRes.status === 404) {
     // Batch status lives in the backend's memory, so a restart loses it
-    update = { test_status: "error", test_failure: "Test was interrupted (the funnel tester restarted)" };
+    // Batch status lives in the backend's memory, so a restart loses it. The results
+    // stored on the funnel are from an older test: not shown as this one's
+    update = { test_status: "error", test_failure: "Test was interrupted (the funnel tester restarted)", test_results: null };
   } else if (!statusRes.ok) {
     throw new Error(`Funnel tester responded with status ${statusRes.status}`);
   } else {
@@ -760,7 +762,7 @@ interface UiViewportResult {
   quote_buttons_found: number;
   quote_buttons_working: number;
   // Each quote button that was clicked and what it did, for the website report
-  quote_buttons?: { label: string; position: string | null; works: boolean; outcome: string }[];
+  quote_buttons?: { label: string; position: string | null; works: boolean; outcome: string; picture?: string | null; box?: { x: number; y: number; w: number; h: number } | null }[];
   // The main call-to-action, only checked when the page has no quote buttons
   cta: { label: string; works: boolean } | null;
   // UK spelling / grammar mistakes in the page text; checked on desktop only
@@ -862,6 +864,8 @@ async function readUiResult(
       position: b.position ?? null,
       works: !!b.works,
       outcome: String(b.outcome ?? "").slice(0, 200),
+      // A button that doesn't work: the page with it marked in red
+      ...(b.works ? {} : { picture: typeof b.picture === "string" ? b.picture : null, box: b.box ?? null }),
     })),
     cta,
     grammar_issues: grammarIssues,

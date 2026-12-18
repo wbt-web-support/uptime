@@ -16,6 +16,7 @@ import {
   deviceOutcome,
   isWaitingForOtp,
   onlySafeStops,
+  wasCutOff,
   SAFE_STOP_WORDS,
   type RunDigest,
   LOG_STYLE,
@@ -1644,13 +1645,13 @@ export default function FunnelTestPage() {
       resultView === "both"
         ? f.test_status === "passed"
           ? "passed"
-          : (f.test_status === "failed" || f.test_status === "error") && !onlySafeStops(f)
+          : (f.test_status === "failed" || f.test_status === "error") && !onlySafeStops(f) && !wasCutOff(f)
             ? "failed"
             : "untested"
         : (() => {
             const r = deviceResult(f, resultView);
             // Safe mode stopping before the submit is not a failure
-            return !r ? "untested" : r.status === "passed" ? "passed" : deviceOutcome(r) === "not_submitted" ? "untested" : "failed";
+            return !r ? "untested" : r.status === "passed" ? "passed" : deviceOutcome(r) === "not_submitted" || deviceOutcome(r) === "stopped" ? "untested" : "failed";
           })();
     // "Working" only when every stage worked - a submitted form whose thank-you
     // page buttons (Save quote, Checkout) failed isn't working
@@ -1664,10 +1665,11 @@ export default function FunnelTestPage() {
 
   // Form → SMS → Thank-you → Save & Checkout for the devices being shown
   const funnelStages = (f: Funnel): FunnelStages | null =>
-    combineStages(
+    wasCutOff(f) ? null : combineStages(
       viewDevices
         .map(d => deviceResult(f, d))
-        .filter((r): r is NonNullable<DeviceResult> => !!r)
+        // A cut-off test says nothing about the stages
+        .filter((r): r is NonNullable<DeviceResult> => !!r && deviceOutcome(r) !== "stopped")
         .map(r => deriveStages(r))
     );
 
@@ -1805,6 +1807,8 @@ export default function FunnelTestPage() {
     const switchedOff = allFunnels.length - total;
     // "Not tested" funnels that were in fact tested, and stopped by safe mode before the submit
     const safeStopped = toTest.filter(f => funnelState(f) === "untested" && onlySafeStops(f)).length;
+    // Tests cut off by a tester restart or Stop: to run again, not failing
+    const cutOff = toTest.filter(f => funnelState(f) === "untested" && wasCutOff(f)).length;
     const status =
       total === 0 && allFunnels.length > 0
         ? { text: "All funnels switched off", cls: "bg-gray-100 text-gray-800 dark:bg-muted dark:text-muted-foreground" }
@@ -1814,6 +1818,8 @@ export default function FunnelTestPage() {
           ? { text: total === 1 ? "Not working" : `${failed} of ${total} failing`, cls: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300" }
           : state === "passed"
             ? { text: total === 1 ? "Working" : `All ${total} working`, cls: "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300" }
+            : cutOff > 0 && (state === "partial" || state === "untested")
+              ? { text: `${cutOff} interrupted · run again`, cls: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300" }
             : state === "partial"
               ? {
                   text: safeStopped === untested ? `${untested} stopped before submit (safe mode)` : `${untested} not tested yet`,

@@ -37,6 +37,11 @@ import { buildQaReport, type QaReport } from "./qa/report";
 import { fromAiStandIns, poolCores, toAiStandIns } from "./phoneMask";
 import { extractApiPrices, type ApiPriceItem, checkPricing, PRICE_SCRIPT, toStepPrices, type PricingResult, type StepPrices } from "./pricing";
 import { FALLBACK_POSTCODE, TEST_POSTCODE } from "./testPostcode";
+import { imageWhy, linkWhy, wasSkipped, type JourneyBox, type JourneyStep, type PageProblem } from "./journey";
+import { readBrokenImages, watchImages } from "./brokenImages";
+import { readBrokenLinks } from "./brokenLinks";
+import { pickOption, type DropdownOption } from "./selectChoice";
+import { readJourneyActions, readJourneyPage } from "./journeyCapture";
 import { buildFormCases, looksLikeFormSend, probeBack, probeValidation, type FormCase, type ProbeBlock } from "./formCases";
 
 try {
@@ -215,8 +220,13 @@ export interface StepLog {
   screenshot: string;
   tracking: TrackingCheck;
   uiIssues: string[];
+  // Pictures that don't load and links to pages that don't exist, first seen on this step,
+  // each with a picture marking it (see brokenImages.ts, brokenLinks.ts)
+  problems?: PageProblem[];
   // The £ values and headings this step showed (see pricing.ts)
   prices?: StepPrices;
+  // In plain words: the page, what was pressed, where it went (see journey.ts)
+  journey?: JourneyStep;
 }
 
 export interface WalkResult {
@@ -1251,9 +1261,11 @@ async function screenshotAndAnalyze(
   log: (msg: string) => void,
   stepLabel: string,
   pendingUiChecks: Promise<void>[]
-): Promise<{ tracking: TrackingCheck; uiIssues: string[]; prices: StepPrices | undefined }> {
+): Promise<{ tracking: TrackingCheck; uiIssues: string[]; prices: StepPrices | undefined; problems: PageProblem[] }> {
   const ok = await safeScreenshot(page, screenshotPath, log);
   const tracking = await checkTracking(page);
+  // Pictures that don't load and broken links, read in code and marked on a picture
+  const problems = await findPageProblems(page, screenshotPath, log, stepLabel);
   // The prices shown on this step, read in code (the AI never judges prices)
   const prices = await page
     .evaluate(PRICE_SCRIPT)
@@ -1274,7 +1286,80 @@ async function screenshotAndAnalyze(
       })
     );
   }
-  return { tracking, uiIssues, prices };
+  return { tracking, uiIssues, prices, problems };
+}
+
+/**
+ * A picture of the page with one thing in view (a broken picture, link or button), and
+ * where it is on that picture in percent, for the red box. The page is scrolled back to
+ * where it was afterwards, so the walk carries on as before. Null when it can't be shown.
+ */
+async function markProblem(page: Page, selector: string, picturePath: string, log: (msg: string) => void): Promise<{ picture: string; box: JourneyBox } | null> {
+  const el = page.locator(selector).first();
+  if (!(await el.count().catch(() => 0))) return null;
+  const scroll = (await page.evaluate("[scrollX, scrollY]").catch(() => null)) as [number, number] | null;
+  try {
+    await el.evaluate((e) => e.scrollIntoView({ block: "center" }), undefined, { timeout: 1000 }).catch(() => {});
+    await page.waitForTimeout(250);
+    const b = await el.boundingBox({ timeout: 1000 }).catch(() => null);
+    const view = page.viewportSize() ?? ((await page.evaluate("({ width: innerWidth, height: innerHeight })").catch(() => null)) as { width: number; height: number } | null);
+    if (!b || !view) return null;
+    const x1 = Math.max(0, b.x), y1 = Math.max(0, b.y);
+    const x2 = Math.min(view.width, b.x + b.width), y2 = Math.min(view.height, b.y + b.height);
+    if (x2 - x1 < 3 || y2 - y1 < 3) return null; // not on the screen
+    if (!(await safeScreenshot(page, picturePath, log))) return null;
+    const pct = (n: number, of: number) => Math.round((n / of) * 1000) / 10;
+    return { picture: picturePath, box: { x: pct(x1, view.width), y: pct(y1, view.height), w: pct(x2 - x1, view.width), h: pct(y2 - y1, view.height) } };
+  } finally {
+    if (scroll) await page.evaluate(`scrollTo(${scroll[0]}, ${scroll[1]})`).catch(() => {});
+  }
+}
+
+// Problems already reported in this test (one Set per page): a broken footer link is
+// shown once, on the first step it appears on, not on every step
+const reportedProblems = new WeakMap<Page, Set<string>>();
+
+/** The broken pictures and links on the page now, each marked on a picture (never throws). */
+async function findPageProblems(page: Page, screenshotPath: string, log: (msg: string) => void, stepLabel: string): Promise<PageProblem[]> {
+  if (!reportedProblems.has(page)) reportedProblems.set(page, new Set());
+  const reported = reportedProblems.get(page)!;
+  const problems: PageProblem[] = [];
+  const images = await readBrokenImages(page).catch(() => []);
+  const links = await readBrokenLinks(page).catch(() => []);
+  const base = screenshotPath.replace(/\.png$/i, "");
+  for (const im of images) {
+    if (reported.has(`img|${im.src}`) || problems.length >= 6) continue;
+    reported.add(`img|${im.src}`);
+    const marked = im.mark !== undefined ? await markProblem(page, `[data-wbt-img="${im.mark}"]`, `${base}-problem-${problems.length + 1}.png`, log) : null;
+    problems.push({ kind: "image", target: im.src, status: im.status, why: imageWhy(im.status), picture: marked?.picture ?? null, box: marked?.box ?? null });
+  }
+  for (const l of links) {
+    if (reported.has(`link|${l.href}`) || problems.length >= 6) continue;
+    reported.add(`link|${l.href}`);
+    const marked = await markProblem(page, `[data-wbt-link="${l.mark}"]`, `${base}-problem-${problems.length + 1}.png`, log);
+    problems.push({ kind: "link", target: l.href, ...(l.text ? { text: l.text } : {}), status: l.status, why: linkWhy(l.status), picture: marked?.picture ?? null, box: marked?.box ?? null });
+  }
+  if (problems.length) log(`${stepLabel} - found ${problems.length} broken picture(s)/link(s): ${problems.map((p) => p.target).join(", ").slice(0, 300)}`);
+  return problems;
+}
+
+/**
+ * The page and what is about to be pressed on it, with a picture: call it before the
+ * actions run, and the returned function after them. Never stops a test: without a
+ * picture or a name the step is still recorded.
+ */
+async function startJourneyStep(page: Page, actions: PlannedAction[], picturePath: string, log: (msg: string) => void, hideValues = false) {
+  const frame = actions.find((a) => a.frame)?.frame;
+  const { did, selectors } = await readJourneyActions(page, actions, hideValues).catch(() => ({ did: [], selectors: [] as string[] }));
+  const pictured = did.length > 0 && (await safeScreenshot(page, picturePath, log));
+  const from = await readJourneyPage(page, frame);
+  return async (warnings: string[], more: { nothingPressed?: boolean; notSent?: boolean } = {}): Promise<JourneyStep> => ({
+    from,
+    did: more.nothingPressed ? [] : did.filter((_, i) => !wasSkipped(warnings, selectors[i])),
+    picture: pictured ? picturePath : null,
+    to: await readJourneyPage(page, frame),
+    ...(more.notSent ? { notSent: true } : {}),
+  });
 }
 
 const OTP_POLL_INTERVAL_MS = 4000;
@@ -1572,6 +1657,9 @@ export interface QuoteButtonResult {
   resultingUrl: string;
   error: string | null;
   screenshot: string | null;
+  // A button that doesn't work: the page with the button in view, and where it is (percent)
+  picture?: string | null;
+  box?: JourneyBox | null;
 }
 
 // The page's visible text for the UK spelling & grammar check, minus customer
@@ -1756,13 +1844,26 @@ async function checkAllQuoteButtons(
         .evaluate(() => ({
           url: location.href,
           formFieldCount: document.querySelectorAll("input, textarea, select").length,
-          hasVisibleDialog: Array.from(document.querySelectorAll('[role="dialog"], .modal, [aria-modal="true"]')).some((el) => {
+          // A "#section" link: is the part of the page it points to there, and on screen?
+          hashTargetVisible: (() => {
+            const id = decodeURIComponent(location.hash.slice(1));
+            if (!id) return false;
+            const el = document.getElementById(id) ?? document.getElementsByName(id)[0];
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && style.visibility !== "hidden" && style.display !== "none";
+          })(),
+          hasVisibleDialog: Array.from(document.querySelectorAll('[role="dialog"], .modal, [aria-modal="true"], .elementor-popup-modal, .pum-active')).some((el) => {
             const r = el.getBoundingClientRect();
             const style = getComputedStyle(el);
             return r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none";
           }),
         }))
-        .catch(() => ({ url: page.url(), formFieldCount: 0, hasVisibleDialog: false }));
+        .catch(() => ({ url: page.url(), formFieldCount: 0, hashTargetVisible: false, hasVisibleDialog: false }));
+      // Only "#something" was added to the address: the same page, so it must show something
+      const samePage = after.url.split("#")[0] === before.url.split("#")[0];
+      const hash = after.url.includes("#") ? after.url.slice(after.url.indexOf("#")) : "";
 
       const openedTab = newTab as Page | null;
       let shotPage: Page = page;
@@ -1772,7 +1873,7 @@ async function checkAllQuoteButtons(
         result.resultingUrl = openedTab.url();
         result.outcome = `opened ${openedTab.url()} in a new tab`;
         shotPage = openedTab;
-      } else if (after.url !== before.url) {
+      } else if (after.url !== before.url && !samePage) {
         result.works = true;
         result.resultingUrl = after.url;
         result.outcome = `went to ${after.url}`;
@@ -1782,6 +1883,15 @@ async function checkAllQuoteButtons(
       } else if (after.formFieldCount > before.formFieldCount) {
         result.works = true;
         result.outcome = "showed a form on the same page";
+      } else if (after.url !== before.url && after.hashTargetVisible) {
+        result.works = true;
+        result.resultingUrl = after.url;
+        result.outcome = `moved to the "${hash}" part of the same page`;
+      } else if (after.url !== before.url) {
+        // Found via real testing: "GET A FIXED PRICE QUOTE" linked to "#menu-popup", a pop-up
+        // that never opened - the address changed, but the visitor saw nothing happen
+        result.resultingUrl = after.url;
+        result.outcome = `nothing opened - it only added "${hash}" to the address, and no pop-up, form or "${hash}" section appeared`;
       } else {
         result.outcome = "clicked but nothing happened - may be broken";
       }
@@ -1830,6 +1940,25 @@ async function checkAllQuoteButtons(
         }
       } catch (linkErr) {
         log(`quote button ${i + 1} link check failed: ${linkErr}`);
+      }
+    }
+    // A button that doesn't work: a picture of the page with the button marked in red
+    if (!result.works && !shouldStop()) {
+      try {
+        const markShot = `${screenshotDir}/${viewport}-quote-${i + 1}-marked.png`;
+        let marked = await markProblem(page, `[data-wbt-quote="${i}"]`, markShot, log);
+        if (!marked) {
+          // It left the page (or the page changed): open it again and find the button
+          await openLandingPage(page, url);
+          await page.evaluate(MARK_QUOTE_BUTTONS_SCRIPT);
+          marked = await markProblem(page, `[data-wbt-quote="${i}"]`, markShot, log);
+        }
+        if (marked) {
+          result.picture = marked.picture;
+          result.box = marked.box;
+        }
+      } catch (err) {
+        log(`quote button ${i + 1}: no picture of it (${String(err).split("\n")[0]})`);
       }
     }
     log(`quote button ${i + 1}/${buttons.length} "${btn.text}" (${viewport}): ${result.works ? "✓" : "✕"} ${result.outcome}`);
@@ -1936,8 +2065,11 @@ export async function checkPageUi(
     // if no link to the funnel was found on it.
     if (entryHint && !shouldStop()) {
       await openLandingPage(page, url);
-      const servicePage = (await findLandingPagesFor(page, entryHint)).find((p) => p.linksToFunnel || quoteButtons.length === 0);
-      if (servicePage) {
+      // Found via real testing: on mobile the first page found (/ashp) had no quote buttons
+      // while /heat-pumps/ had 7 - so the next pages are tried too (at most 3)
+      const servicePages = (await findLandingPagesFor(page, entryHint)).filter((p) => p.linksToFunnel || quoteButtons.length === 0).slice(0, 3);
+      for (const servicePage of servicePages) {
+        if (shouldStop()) break;
         log(
           quoteButtons.length === 0
             ? `no quote buttons on the homepage - checking ${servicePage.href}, the page that leads to this funnel (${viewport})`
@@ -1949,6 +2081,7 @@ export async function checkPageUi(
           if (quoteButtons.length === 0) landingUrl = servicePage.href;
           else alsoCheckedUrl = servicePage.href;
           quoteButtons = [...quoteButtons, ...found];
+          break;
         }
       }
     }
@@ -4547,7 +4680,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
         const radioGroup = await frame
           .locator(selector)
           .first()
-          .evaluate((el) => (el instanceof HTMLInputElement && el.type === "radio" && el.name ? el.name : null))
+          .evaluate((el) => (el instanceof HTMLInputElement && el.type === "radio" && el.name ? el.name : null), undefined, LOOKUP)
           .catch(() => null);
         if (radioGroup) {
           const key = `${action.frame ?? 0}:${radioGroup}`;
@@ -4576,7 +4709,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
         (await frame
           .locator(selector)
           .first()
-          .evaluate((el) => el instanceof HTMLInputElement && el.type === "file")
+          .evaluate((el) => el instanceof HTMLInputElement && el.type === "file", undefined, LOOKUP)
           .catch(() => false));
       if (isFileInput) {
         await uploadTestPhoto(page, frame, selector);
@@ -4590,13 +4723,13 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
         const inputType = await frame
           .locator(selector)
           .first()
-          .evaluate((el) => (el as HTMLInputElement).type)
+          .evaluate((el) => (el as HTMLInputElement).type, undefined, LOOKUP)
           .catch(() => null);
         if (inputType === "checkbox" || inputType === "radio") {
           const wantsChecked = !/^(false|0|no|off|)$/i.test((action.value ?? "true").trim());
           if (wantsChecked) {
             await pressCheckbox(frame, selector, actionTimeout).catch(async () => {
-              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
+              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click(), undefined, LOOKUP);
             });
           } else {
             await frame.uncheck(selector, { timeout: actionTimeout }).catch(() => {});
@@ -4633,7 +4766,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
                 return type === "checkbox" || type === "radio";
               }
               return role === "checkbox" || role === "radio";
-            })
+            }, undefined, LOOKUP)
             .catch(() => true); // unknown -> assume real, keep the existing .check() path
 
           // The commonest non-input target is a <label> for a real checkbox, e.g.
@@ -4655,7 +4788,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
                   }
                   if (!control.checked) control.click();
                   return control.checked;
-                })
+                }, undefined, LOOKUP)
                 .catch(() => null);
 
           if (labelControlChecked !== null) {
@@ -4667,7 +4800,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
             }
           } else if (!isRealCheckable) {
             await press(frame.locator(selector).first(), { timeout: actionTimeout }).catch(async () => {
-                await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
+                await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click(), undefined, LOOKUP);
               });
             usedFallback = true;
           } else {
@@ -4718,7 +4851,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
               // shared "name" attribute across two same-purpose checkboxes,
               // where the real <input> is CSS-hidden so :visible can't
               // narrow it down to one).
-              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
+              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click(), undefined, LOOKUP);
               usedFallback = true;
             } else {
               throw checkErr;
@@ -4742,20 +4875,20 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
               return input instanceof HTMLInputElement && input.type === "checkbox"
                 ? input.checked
                 : null;
-            })
+            }, undefined, LOOKUP)
             .catch(() => null);
           if (checkedState === false) {
             const isChecked = () =>
               frame
                 .locator(selector)
                 .first()
-                .evaluate((el) => (el as HTMLInputElement).checked)
+                .evaluate((el) => (el as HTMLInputElement).checked, undefined, LOOKUP)
                 .catch(() => null);
             if (!usedFallback) {
               await frame
                 .locator(selector)
                 .first()
-                .evaluate((el) => (el as HTMLElement).click())
+                .evaluate((el) => (el as HTMLElement).click(), undefined, LOOKUP)
                 .catch(() => {});
             }
             if ((await isChecked()) !== true) {
@@ -4766,7 +4899,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
               const labelHandle = await frame
                 .locator(selector)
                 .first()
-                .evaluateHandle((el) => (el as HTMLInputElement).labels?.[0] ?? el.closest("label") ?? el.parentElement)
+                .evaluateHandle((el) => (el as HTMLInputElement).labels?.[0] ?? el.closest("label") ?? el.parentElement, undefined, LOOKUP)
                 .catch(() => null);
               const label = labelHandle?.asElement();
               if (label) await (isTouch(page) ? label.tap({ timeout: 2000, force: true }) : label.click({ timeout: 2000, force: true })).catch(() => {});
@@ -4786,7 +4919,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
           // right value, so just skip the fill instead of timing out.
           const isReadonly = await frame
             .locator(selector)
-            .evaluate((el) => (el as HTMLInputElement).hasAttribute("readonly"))
+            .evaluate((el) => (el as HTMLInputElement).hasAttribute("readonly"), undefined, LOOKUP)
             .catch(() => false);
           if (isReadonly) {
             notes.push(`skipped fill on "${selector}" - field is readonly (already pre-filled)`);
@@ -4806,7 +4939,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
             // immediately rather than surfacing as an unexplained stuck form.
             await frame
               .locator(selector)
-              .evaluate((el) => (el as HTMLElement).blur())
+              .evaluate((el) => (el as HTMLElement).blur(), undefined, LOOKUP)
               .catch(() => {});
             const actualValue = await frame
               .locator(selector)
@@ -4898,7 +5031,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
               // and hit-testing entirely, invoking the real click handler.
               // .first(): with two matching buttons (header + page) the bare
               // locator threw "strict mode violation" and failed the step
-              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
+              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click(), undefined, LOOKUP);
               notes.push(
                 `click on "${selector}" was blocked by ${blocker} and had to bypass it - worth checking this on the live site`
               );
@@ -4908,7 +5041,7 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
               // wait-until-stable check times out on every attempt even
               // though a real person can tap it fine. The DOM click doesn't
               // need the element to be still.
-              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click());
+              await frame.locator(selector).first().evaluate((el) => (el as HTMLElement).click(), undefined, LOOKUP);
             } else if (await clickFallback(page, frame, action.selector, notes)) {
               // handled - see clickFallback
             } else {
@@ -4916,20 +5049,37 @@ async function applyActions(page: Page, plannedActions: PlannedAction[], recorde
             }
           }
           break;
-        case "select":
-          try {
-            await frame.locator(selector).selectOption(
-              { label: action.value ?? "" },
-              { timeout: actionTimeout }
-            );
-          } catch {
-            // model may have given the option's value attribute instead of
-            // its visible label - fall back to matching on that
-            await frame.locator(selector).selectOption(action.value ?? "", {
-              timeout: actionTimeout,
-            });
+        case "select": {
+          const dropdown = frame.locator(selector).first();
+          const readOptions = () =>
+            dropdown
+              .evaluate((el) => Array.from((el as HTMLSelectElement).options ?? []).map((o) => ({ label: o.label || o.text || "", value: o.value, disabled: o.disabled })), undefined, LOOKUP)
+              .catch(() => [] as DropdownOption[]);
+          const wanted = action.value ?? "";
+          const listed = (opts: DropdownOption[]) => opts.some((o) => o.label.trim() === wanted.trim() || o.value === wanted);
+          // A list that fills in after an earlier answer (models after the make): wait a moment
+          let options = await readOptions();
+          for (let waited = 0; !listed(options) && waited < 3000; waited += 300) {
+            await page.waitForTimeout(300);
+            options = await readOptions();
+          }
+          if (listed(options)) {
+            try {
+              await dropdown.selectOption({ label: wanted }, { timeout: actionTimeout });
+            } catch {
+              // model may have given the option's value attribute instead of
+              // its visible label - fall back to matching on that
+              await dropdown.selectOption(wanted, { timeout: actionTimeout });
+            }
+          } else {
+            // The AI's choice isn't in the list (see selectChoice.ts): choose what a visitor could
+            const pick = pickOption(options, wanted);
+            if (!pick) throw new Error(`the list "${selector}" has no choices to pick from`);
+            await dropdown.selectOption(pick.value !== "" ? pick.value : { label: pick.label }, { timeout: actionTimeout });
+            notes.push(`chose "${pick.label}" in "${selector}" - "${wanted}" isn't in that list (the AI's guess, not a website problem)`);
           }
           break;
+        }
       }
       }
     } catch (err) {
@@ -5314,6 +5464,8 @@ async function walkFunnelInner(
   // Most sites set the key in their own script - Stripe("pk_live_...") - rather
   // than in a URL (seen on ACF: client.js, with the live key commented out and a
   // test key in use). Read the site's pages and scripts for it, skipping comments.
+  // Images that answer with an error, for the broken-image check on each step
+  watchImages(page);
   page.on("response", (response) => {
     if (paymentKeyLogged) return;
     const type = response.request().resourceType();
@@ -5666,6 +5818,28 @@ async function walkFunnelInner(
           log(`step ${stepNumber} - asking AI what to do...`);
           plan = await ask(html, attemptsOnThisPage, guessCorrection);
           guessCorrection = undefined;
+          // An answer that led out of the quote before, chosen again: never pressed. Seen on
+          // EV chargers: "Over 25 metres" goes to /callback/; the AI was told not to pick it
+          // again and did, twice, until the test ran out of steps. Asked once more; if it
+          // still insists, that click is dropped.
+          const sameAnswer = (s: string) => s.replace(/["’]/g, "'").replace(/\s+/g, " ").trim().toLowerCase();
+          const deadEnds = new Set(deadEndPicks.map(sameAnswer));
+          const deadEndRepeats = (p: typeof plan) =>
+            (p?.actions ?? []).filter((a) => (a.type === "click" || a.type === "check") && deadEnds.has(sameAnswer(a.selector)));
+          if (plan && !plan.isComplete && deadEndRepeats(plan).length > 0) {
+            const again = deadEndRepeats(plan).map((a) => a.selector);
+            log(`step ${stepNumber} - the AI chose ${again.map((s) => `"${s}"`).join(", ")} again, which led out of the quote before - asking it for a different option`);
+            plan = await ask(
+              html,
+              attemptsOnThisPage,
+              `You chose ${again.map((s) => `"${s}"`).join(", ")} again, but that answer leads OUT of the quote (to a callback or "sorry" page) - it was already tried. Pick a DIFFERENT option for this question.`
+            );
+            const still = deadEndRepeats(plan);
+            if (plan && still.length > 0) {
+              plan.actions = plan.actions.filter((a) => !still.includes(a));
+              log(`step ${stepNumber} - the AI insisted on a dead-end answer: that click is dropped (not pressed)`);
+            }
+          }
           // An exact-HTML match is too strict to tell "same page" on its own: a
           // chat widget or tracking iframe changing its URL, or an error message
           // flickering, makes the HTML differ even though nothing progressed. Seen
@@ -5916,7 +6090,7 @@ async function walkFunnelInner(
       if (plan.isComplete || plan.isBlocked) {
         completed = plan.isComplete === true;
         const screenshotPath = `${opts.screenshotDir}/${stepNumber}_${plan.isComplete ? "complete" : "blocked"}.png`;
-        const { tracking, uiIssues, prices } = await screenshotAndAnalyze(
+        const { tracking, uiIssues, prices, problems } = await screenshotAndAnalyze(
           page,
           screenshotPath,
           viewport,
@@ -5945,7 +6119,9 @@ async function walkFunnelInner(
           screenshot: screenshotPath,
           tracking,
           uiIssues,
+          problems,
           prices,
+          journey: await (await startJourneyStep(page, [], screenshotPath, log))([]),
         });
         if (plan.isComplete && opts.testFinalActions !== false && allowLive) {
           // The results page has to show something before its buttons are tested -
@@ -5974,6 +6150,7 @@ async function walkFunnelInner(
       if (!allowLive && (plan.needsOtp || typesContactDetails(plan.actions ?? [], twilioNumber))) {
         const fills = plan.needsOtp ? [] : plan.actions.filter((a) => a.type === "fill" || a.type === "select" || a.type === "check");
         let warnings: string[] = [];
+        const journeyStep = await startJourneyStep(page, fills, `${opts.screenshotDir}/${stepNumber}_before.png`, log);
         // Validation check first (nothing can be sent while it runs), then the real fill
         if (!plan.needsOtp && !shouldStop()) {
           const here = page.url();
@@ -5992,7 +6169,7 @@ async function walkFunnelInner(
         }
         log(`step ${stepNumber} - ${failure}`);
         const screenshotPath = `${opts.screenshotDir}/${stepNumber}.png`;
-        const { tracking, uiIssues, prices } = await screenshotAndAnalyze(page, screenshotPath, viewport, log, `step ${stepNumber}`, pendingUiChecks);
+        const { tracking, uiIssues, prices, problems } = await screenshotAndAnalyze(page, screenshotPath, viewport, log, `step ${stepNumber}`, pendingUiChecks);
         if (!tracking.gtmPresent) gtmPresentThroughout = false;
         if (!tracking.gtagPresent) gtagPresentThroughout = false;
         steps.push({
@@ -6004,7 +6181,9 @@ async function walkFunnelInner(
           screenshot: screenshotPath,
           tracking,
           uiIssues,
+          problems,
           prices,
+          journey: await journeyStep(warnings, { notSent: true }),
         });
         // Back keeps the answers: the end of the walk anyway, and nothing can be sent
         if (safeStopped && !shouldStop()) {
@@ -6173,6 +6352,7 @@ async function walkFunnelInner(
           }
         }
 
+        let otpJourney: Awaited<ReturnType<typeof startJourneyStep>> | null = null;
         let otpWarnings: string[] = lockedPhoneWarning ? [lockedPhoneWarning] : [];
         if (!code && otpBlocked) {
           failure = `OTP blocked at step ${stepNumber} by Twilio's content filter (Error 30038) - the site sent the code but Twilio removed the digits before it reached us. Needs Twilio to allow inbound OTP messages on this account; not a site or code issue.`;
@@ -6201,6 +6381,7 @@ async function walkFunnelInner(
           log(`ABORT: ${failure}`);
         } else {
           try {
+            otpJourney = await startJourneyStep(page, otpActions, `${opts.screenshotDir}/${stepNumber}_before.png`, log, true);
             otpWarnings = [...otpWarnings, ...(await applyActions(page, otpActions, recorder))];
             await settled(page, 1000);
             await page.waitForLoadState("networkidle", { timeout: 4000 }).catch(() => {});
@@ -6254,7 +6435,7 @@ async function walkFunnelInner(
         }
 
         const screenshotPath = `${opts.screenshotDir}/${stepNumber}_otp.png`;
-        const { tracking, uiIssues, prices } = await screenshotAndAnalyze(
+        const { tracking, uiIssues, prices, problems } = await screenshotAndAnalyze(
           page,
           screenshotPath,
           viewport,
@@ -6273,7 +6454,9 @@ async function walkFunnelInner(
           screenshot: screenshotPath,
           tracking,
           uiIssues,
+          problems,
           prices,
+          journey: await (otpJourney ?? (await startJourneyStep(page, [], screenshotPath, log)))(otpWarnings),
         });
 
         if (failure) break;
@@ -6352,23 +6535,29 @@ async function walkFunnelInner(
             ? a.value ?? ""
             : await page
                 .frames()
-                [a.frame ?? 0]?.locator(a.selector)
+                [a.frame ?? 0]?.locator((await page.frames()[a.frame ?? 0]?.locator(`${a.selector}:visible`).count().catch(() => 0)) ? `${a.selector}:visible` : a.selector)
                 .first()
                 .evaluate(ANSWER_LABEL_SCRIPT, undefined, { timeout: 1000 })
                 .catch(() => "");
         if (label && !FORWARD_LABEL.test(label)) picksHere.push({ step: stepNumber, label, selector: a.selector });
       }
+      const journeyStep = await startJourneyStep(page, plan.actions, `${opts.screenshotDir}/${stepNumber}_before.png`, log);
+      let nothingPressed = false;
       try {
         actionWarnings = await applyActions(page, plan.actions, recorder);
         wrongGuesses = 0;
-        answerPath.push(...picksHere);
+        // Only answers really pressed: not a held-back click or the "Skip to content" link
+        answerPath.push(...picksHere.filter((p) => !wasSkipped(actionWarnings, p.selector)));
         actionsMs = Date.now() - actionsStart;
         const answerPicks = plan.actions.filter(
           (a) => (a.type === "click" || a.type === "check") && !FORWARD_OR_SEARCH_SELECTOR.test(a.selector)
         );
+        // The next question is already showing and has stopped changing
+        let alreadySettled = false;
         if (answerPicks.length > 0 && !plan.actions.some((a) => a.type === "fill")) {
           await settled(page, 600);
           const visibleAfter = await page.evaluate(() => document.body.innerText).catch(() => "");
+          alreadySettled = !!visibleAfter && visibleAfter !== visibleBefore && page.url() === urlBefore;
           const message = DEAD_END_TEXT.exec(visibleAfter)?.[0];
           if (message && !DEAD_END_TEXT.test(visibleBefore)) {
             for (const a of answerPicks) if (!deadEndPicks.includes(a.selector)) deadEndPicks.push(a.selector);
@@ -6389,7 +6578,7 @@ async function walkFunnelInner(
         // chat widgets) never reach networkidle, and measured runs showed
         // click-only steps burning the full 4s cap on almost every step.
         const hadFill = plan.actions.some((a) => a.type === "fill");
-        await settled(page, hadFill ? 1000 : 600);
+        await settled(page, hadFill ? 1000 : alreadySettled ? 100 : 600);
         await page.waitForLoadState("networkidle", { timeout: hadFill ? 4000 : 1500 }).catch(() => {
           // persistent background activity on real sites - fine, proceed anyway
         });
@@ -6510,6 +6699,7 @@ async function walkFunnelInner(
         // made. Only treat it as a real failure when the page looks the same
         // as when we read it (a genuinely broken/missing form).
         const isTotalSelectorMiss = /Every action failed/.test(String(err));
+        nothingPressed = isTotalSelectorMiss;
         const currentHtml = isTotalSelectorMiss ? await getAllFramesHtml(page).catch(() => "") : "";
         if (isTotalSelectorMiss && currentHtml && currentHtml !== lastHtml) {
           const note = `every selector in this plan was gone by execution time, but the page had already changed since it was read (likely already submitted/advanced) - treated as stale, not a failure: ${err}`;
@@ -6568,7 +6758,7 @@ async function walkFunnelInner(
       const settleMs = Date.now() - actionsStart - actionsMs;
       const screenshotStart = Date.now();
       const screenshotPath = `${opts.screenshotDir}/${stepNumber}.png`;
-      const { tracking, uiIssues, prices } = await screenshotAndAnalyze(
+      const { tracking, uiIssues, prices, problems } = await screenshotAndAnalyze(
         page,
         screenshotPath,
         viewport,
@@ -6594,7 +6784,9 @@ async function walkFunnelInner(
         screenshot: screenshotPath,
         tracking,
         uiIssues,
+        problems,
         prices,
+        journey: await journeyStep(actionWarnings, { nothingPressed }),
       });
 
       if (failure) break;

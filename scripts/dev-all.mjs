@@ -15,5 +15,9 @@ const run = (name, args) => {
   return child;
 };
 
-const children = [run("app", ["run", "dev"]), run("tester", ["run", "tester"])];
+// The tester runs WITHOUT auto-restart: with it, saving any tester file restarted the
+// tester and cut off every test running at that moment ("Interrupted - run again").
+// Restart dev:all to load tester changes. TESTER_WATCH=true brings auto-restart back.
+const tester = process.env.TESTER_WATCH === "true" ? ["run", "tester"] : ["--prefix", "tester", "run", "start"];
+const children = [run("app", ["run", "dev"]), run("tester", tester)];
 process.on("SIGINT", () => children.forEach((c) => c.kill()));

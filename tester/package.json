@@ -12,7 +12,12 @@
     "test:site": "tsx test/siteCheck.test.ts",
     "test:catalog": "tsx test/issueCatalog.test.ts",
     "test:form": "tsx test/formCases.test.ts",
-    "test": "tsx test/issueCatalog.test.ts && tsx test/formCases.test.ts && tsx test/phoneMask.test.ts && tsx test/siteCheck.test.ts && tsx test/pricing.test.ts && tsx test/qaFlow.test.ts"
+    "test:pacing": "tsx test/pacing.test.ts",
+    "test:journey": "tsx test/journey.test.ts",
+    "test": "tsx test/issueCatalog.test.ts && tsx test/formCases.test.ts && tsx test/journey.test.ts && tsx test/brokenImages.test.ts && tsx test/quoteButtons.test.ts && tsx test/selectChoice.test.ts && tsx test/pacing.test.ts && tsx test/phoneMask.test.ts && tsx test/siteCheck.test.ts && tsx test/pricing.test.ts && tsx test/qaFlow.test.ts",
+    "test:images": "tsx test/brokenImages.test.ts",
+    "test:buttons": "tsx test/quoteButtons.test.ts",
+    "test:select": "tsx test/selectChoice.test.ts"
   },
   "dependencies": {
     "cors": "2.8.6",

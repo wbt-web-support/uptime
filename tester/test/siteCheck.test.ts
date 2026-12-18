@@ -33,7 +33,7 @@ const page = (title: string, body: string) =>
 const nav = `<nav><a href="/" style="font-size:12px">Home</a> <a href="/quote/">Get a quote</a> <a href="/about/">About</a> <a href="/gone/">Old page</a></nav>`;
 
 const pages: Record<string, string> = {
-  "/": page("Home", `${nav}<h1>Heating</h1><p style="font-size:18px">Welcome to our site.</p><img src="/missing.png" alt="Boiler">`),
+  "/": page("Home", `${nav}<h1>Heating</h1><p style="font-size:18px">Welcome to our site.</p><img src="/missing.png" alt="Boiler"><img src="" width="80" height="80" id="photo-preview">`),
   "/quote/": page(
     "Quote",
     `${nav}<h1>Get a quote</h1><div style="width:1400px;background:#eee">A very wide banner</div>
@@ -111,6 +111,8 @@ async function main() {
   check("small text found on mobile", on("small-text", "/"));
   check("small text not checked on desktop", !on("small-text", "/", "desktop"));
   check("broken image found", on("broken-image", "/"));
+  const homeImages = first.pages.find((p) => p.path === "/")?.viewports.mobile?.findings.filter((f) => f.kind === "broken-image").map((f) => f.text) ?? [];
+  check("an empty photo-upload preview is not a broken image", homeImages.length === 1 && /missing\.png/.test(homeImages[0]), homeImages.join(" | "));
   check("console error found", on("console-error", "/about/"));
   check("errors caused by the check refusing a request are not blamed on the website", !on("console-error", "/quote/"), kinds("console-error").map((p) => p.text).join(" | "));
   check("broken internal link found", kinds("broken-link").some((p) => /\/gone\//.test(p.text)));
@@ -161,6 +163,12 @@ async function main() {
   const over = buildCoverage({ found, checkedList: [`${base}/`, `${base}/a`], pages: pagesIn, maxPages: 2, source: "sitemap", stopped: false, linkStatuses: new Map() });
   check("over the page limit says so, with the limit", /over the page limit \(2 pages/.test(over.find((x) => x.path === "/b")!.reason));
   const stopped = buildCoverage({ found, checkedList: [`${base}/`, `${base}/a`, `${base}/b`], pages: pagesIn, maxPages: 30, source: "sitemap", stopped: true, linkStatuses: new Map() });
+  // "/solar" and "/solar/" are one page: opened once and listed once
+  const { orderPages } = await import("../src/siteCheck");
+  const order = orderPages(new URL(`${base}/`), [`${base}/solar`, `${base}/solar/`, `${base}/a/`, `${base}/a`, `${base}/t?x=1`, `${base}/t?x=2`], 30);
+  check("a page linked with and without a trailing slash is opened once", order.length === 5 && order.includes(`${base}/solar`) && !order.includes(`${base}/solar/`), order.join(" "));
+  const twin = buildCoverage({ found: new Map([...found, [`${base}/a/`, new Set<"sitemap" | "links">(["links"])]]), checkedList: [`${base}/`, `${base}/a`], pages: pagesIn, maxPages: 30, source: "sitemap", stopped: false, linkStatuses: new Map() });
+  check("its twin isn't listed as not checked", twin.filter((x) => x.path.startsWith("/a")).length === 1, twin.map((x) => x.path).join(" "));
   check("a stopped check says so for the pages it never reached", /stopped/.test(stopped.find((x) => x.path === "/b")!.reason));
 
   const callsBefore = aiCalls;

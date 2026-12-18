@@ -108,7 +108,7 @@ During a test run:
 
 ### What the dashboard shows during and after a test
 
-- **Stopped before submit (safe mode):** the test went as far as it safely could and stopped just before sending the contact details. This replaces the old "Not tested yet" and "Not reached" wording.
+- **Not tested (stopped before Submit):** the test went as far as it safely could and stopped just before sending the contact details. This replaces the old "Not tested yet" and "Not reached" wording.
 - **Running...** shows in the "Last test" column and on the website page while a test runs.
 - **Closing the page doesn't stop a test.** The server owns the test and saves its result; the page only shows progress. (The "Test all" queue on the list page still runs from the open page. If you close it, the test in progress finishes and is saved, and the rest of the queue doesn't start.)
 - **Time limit:** a test still on "Testing..." after 60 minutes is stopped and marked *"Timed out"*, with the step it was on. Change the limit with `FUNNEL_TEST_TIME_LIMIT_MINUTES` in the main app's settings.
@@ -309,7 +309,7 @@ The website page, the QA panel, the report, the whole-website design check and t
 
 **1 issue found** (in the QA verdict table and in the report) is a link: it opens the report at its issue list.
 
-**Stopped before submit (safe mode)** is a state, not an issue. It is not counted as an issue, and is not shown as "Not tested yet" or "Not reached". The same goes for a test you stopped yourself.
+**Not tested (stopped before Submit)** is a state, not an issue. It is not counted as an issue, and is not shown as "Not tested yet" or "Not reached". The same goes for a test you stopped yourself.
 
 ---
 

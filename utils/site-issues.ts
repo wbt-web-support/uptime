@@ -1,4 +1,4 @@
-import { deriveStages, explainFailure, explainIssue, gtmMissing, type Explanation } from "@/utils/funnel-report";
+import { deriveStages, explainFailure, explainIssue, gtmMissing, isCutOff, type Explanation } from "@/utils/funnel-report";
 
 // Every issue of one device's latest test, explained from the issue catalog
 // (tester/src/issueCatalog.ts). Used by the website page, the Funnel Test list and the
@@ -62,7 +62,8 @@ export function deviceIssues(r: DeviceResultLike | null | undefined, device: Iss
   // 1. Why the test stopped. Safe mode stopping before the submit is a state, not an issue.
   if (r.status !== "passed") {
     const e = explainFailure(r.failure, r.site_problem) ?? explainIssue("UNKNOWN_FAILURE", "The test didn't say why it stopped.");
-    if (!e.notAnIssue) add(e, { affectsStatus: true, source: e.code === "PRICE_MISMATCH" ? "pricing" : "test" });
+    // A cut-off test (tester restarted, Stop pressed) is listed, but the website isn't failing for it
+    if (!e.notAnIssue) add(e, { affectsStatus: !isCutOff(r.failure), source: e.code === "PRICE_MISMATCH" ? "pricing" : "test" });
   }
 
   // 2. Results-page buttons that didn't work, grouped: the same button failing the same

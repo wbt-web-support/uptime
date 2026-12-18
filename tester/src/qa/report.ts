@@ -125,7 +125,7 @@ export interface ReportInput {
     startUrl: string;
     completed: boolean;
     failure: string | null;
-    steps: { stepNumber: number; url: string; actionWarnings: string[] }[];
+    steps: { stepNumber: number; url: string; actionWarnings: string[]; problems?: { kind: string; target: string; text?: string; status: number | string | null; why: string }[] }[];
     consoleErrors: string[];
     pageErrors: string[];
     diagnostics: { outcome: string; reason: string | null; lastStep: number; failedRequests: string[]; funnelUrl: string };
@@ -229,6 +229,34 @@ export function buildQaReport({ result, qa, guard, guardAsked, messages }: Repor
   for (const err of result.consoleErrors.slice(0, 5)) {
     const text = err.slice(0, 300);
     issues.push(issue(causedByTester(err) ? "STOPPED_REQUEST_NOTICED" : "CONSOLE_ERROR", { what: text, subject: text }));
+  }
+
+  const pagePath = (url: string) => {
+    try {
+      return new URL(url).pathname;
+    } catch {
+      return url;
+    }
+  };
+  // Pictures that don't load and broken links on the quote form's steps (each shown once,
+  // on the first step it appears on, with a picture marking it: see the step-by-step view)
+  for (const s of result.steps) {
+    for (const p of s.problems ?? []) {
+      if (p.kind !== "image" && p.kind !== "link") continue;
+      const what =
+        p.kind === "image"
+          ? `Step ${s.stepNumber} (page ${pagePath(s.url)}): the picture ${p.target} doesn't load. ${p.why}`
+          : `Step ${s.stepNumber} (page ${pagePath(s.url)}): the link${p.text ? ` "${p.text}"` : ""} goes to ${p.target}. ${p.why}`;
+      issues.push(
+        issue(p.kind === "image" ? "FORM_BROKEN_IMAGE" : "FORM_BROKEN_LINK", {
+          step: s.stepNumber,
+          what,
+          subject: p.target,
+          request: `GET ${p.target}`,
+          response: p.status !== null ? String(p.status) : "no answer",
+        })
+      );
+    }
   }
 
   // Email checks
