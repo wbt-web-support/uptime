@@ -498,6 +498,53 @@ function LiveRunView({ run }: { run: LiveRun }) {
   );
 }
 
+// Full live view of every test running right now, shown at the top of the list page
+// under the progress bar: one box per device with progress, latest screenshot and log.
+function TestingNowPanel({ funnels, live, messages }: {
+  funnels: { id: string; name: string; url: string }[];
+  live: Record<string, Partial<Record<Device, LiveRun>>>;
+  messages: Record<string, string>;
+}) {
+  if (funnels.length === 0) return null;
+  return (
+    <div className="mb-4 space-y-4">
+      {funnels.map(f => {
+        const runs = live[f.id] ?? {};
+        const devices = (["mobile", "desktop"] as Device[]).filter(d => runs[d]);
+        return (
+          <div key={f.id} className="rounded-lg border border-blue-500/40 bg-blue-500/5 p-4">
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+              <p className="font-medium text-blue-700 dark:text-blue-300">
+                Testing right now: {f.name}
+              </p>
+              <span className="truncate text-xs text-muted-foreground">{f.url}</span>
+            </div>
+            {devices.length === 0 ? (
+              <p className="text-sm text-muted-foreground">{messages[f.id] ?? "Starting…"}</p>
+            ) : (
+              <div className={`grid gap-4 ${devices.length > 1 ? "lg:grid-cols-2" : ""}`}>
+                {devices.map(d => {
+                  const Icon = d === "mobile" ? Smartphone : Monitor;
+                  return (
+                    <div key={d} className="rounded-lg border bg-background p-4">
+                      <div className="mb-3 flex items-center gap-2 text-sm font-medium">
+                        <Icon className="h-4 w-4 text-muted-foreground" />
+                        {d === "mobile" ? "Mobile" : "Desktop"}
+                        <span className="ml-auto"><LiveStatusBadge run={runs[d]!} /></span>
+                      </div>
+                      <LiveRunView run={runs[d]!} />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function DeviceDetail({ result, ui, title, icon: Icon, testing, live, uiRunning, uiMessage }: {
   result?: DeviceResult;
   ui?: UiResult;
@@ -2268,6 +2315,12 @@ export default function FunnelTestPage() {
           )}
         </div>
       )}
+
+      <TestingNowPanel
+        funnels={funnels.filter(f => f.test_status === "running")}
+        live={testLive}
+        messages={testMessages}
+      />
 
       {showAddForm && (
         <form onSubmit={addFunnel} className="mb-4 rounded-lg border p-4">
